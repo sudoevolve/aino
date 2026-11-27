@@ -428,7 +428,7 @@ int run_gallery(aino::WindowConfig& cfg) {
 
 #ifdef AINO_PLATFORM_ANDROID
 // ---- Android（NativeActivity）：窗口由系统给，android_run 等窗口就绪后回调 ----
-static void android_gallery_body(struct android_app* app) {
+static void android_gallery_body(struct aino::detail::AndroidApp* app) {
     aino::WindowConfig cfg;
     cfg.native_surface = app->window;
     cfg.title = "aino gallery";

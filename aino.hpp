@@ -1203,7 +1203,7 @@ struct WindowConfig {
     std::string app_id = "aino";
 
     // ---- Android（NativeActivity）----
-    // 窗口不是程序创建的：系统在 APP_CMD_INIT_WINDOW 时才把 ANativeWindow 递过来。
+    // 窗口不是程序创建的：系统在 AINO_APP_CMD_INIT_WINDOW 时才把 ANativeWindow 递过来。
     // android_main 的胶水层（aino::android_run）会在窗口就绪后带着它构造 Window；
     // 其它平台留空 = 自建窗口，行为与现在完全一致。
     void* native_surface = nullptr;
@@ -1341,9 +1341,8 @@ int system_icon_worker_entry(int argc, char** argv);
 #  include <android/font.h>            // AFont_getFontFilePath（API 29+）
 #  include <android/font_matcher.h>    // AFontMatcher：按文字 run 选字体（API 29+）
 #  include <android/native_activity.h> // 会带上 native_window / rect / window 等头
-#  include <android_native_app_glue.h> // android_app / APP_CMD_*：构建侧需把 NDK 的
-                                       // sources/android/native_app_glue 加进 include
-                                       // 路径并编译同名 .c（android/CMakeLists 已配）
+#  include <android/input.h>
+#  include <android/looper.h>
 #  include <ft2build.h>                // FreeType：不在仓库里，Android 构建由
                                        // CMake 下载官方源码包静态链接（见
                                        // android/CMakeLists.txt）
@@ -17485,7 +17484,7 @@ inline void service_clipboard(Window::Impl* o) {
 //  8.22  Android 后端（NativeActivity）
 //
 //  与四个桌面后端的差别只有三件事的"归属"变了：
-//    1) 窗口是 Activity 给的：APP_CMD_INIT_WINDOW 时才出现，TERM_WINDOW 时收回。
+//    1) 窗口是 Activity 给的：AINO_APP_CMD_INIT_WINDOW 时才出现，TERM_WINDOW 时收回。
 //       胶水入口 aino::android_run 等窗口就绪后用 cfg.native_surface 构造 Window；
 //       surface 收回期间 Canvas.px 置空，render() 的守卫直接跳过，窗口对象与
 //       Ui 状态原地保留，等重新挂载后继续用（转屏不打断输入框内容）。
@@ -17522,11 +17521,78 @@ inline uint64_t android_now_ms() {
     return uint64_t(ts.tv_sec) * 1000u + uint64_t(ts.tv_nsec / 1000000);
 }
 
-// android_run() 记下 android_app 指针，Window 构造函数（android_create）来取。
-// Android 只有一个窗口，全局静态即可；Android 不定义 AINO_PLATFORM_UNIX，
-// 所有 UNIX 分支（X11/Wayland/fontconfig/图标子进程）都不会编译进来。
-inline android_app*& android_app_ref() {
-    static android_app* app = nullptr;
+// -----------------------------------------------------------------------------
+//  最小 NativeActivity 胶水
+//
+//  NDK 的 native_app_glue（sources/android/native_app_glue）要**编进应用**，
+//  与"只分发 aino.hpp"的约定冲突。这里自带一份最小实现：
+//
+//    - NativeActivity 的回调本来就跑在主线程，不需要 glue 那套"命令管道 +
+//      独立工作线程"，直接在回调里派发即可；
+//    - 只保留 aino 用到的能力：窗口创建/销毁/尺寸变化、输入队列、配置变化、
+//      前后台、内容矩形；saved-state、内存回调等一律不实现。
+//
+//  字段名与 NDK 的 android_app 保持同名同义，便于对照与迁移。
+// -----------------------------------------------------------------------------
+struct AndroidApp {
+    void* userData = nullptr;                 // 应用自己的状态（aino 用它挂窗口）
+    void (*onAppCmd)(AndroidApp* app, int32_t cmd) = nullptr;
+    int32_t (*onInputEvent)(AndroidApp* app, AInputEvent* event) = nullptr;
+    ANativeActivity* activity = nullptr;
+    AConfiguration* config = nullptr;
+    ALooper* looper = nullptr;                // 应用线程自己的 looper
+    AInputQueue* inputQueue = nullptr;
+    ANativeWindow* window = nullptr;
+    ARect contentRect{};
+    bool destroyRequested = false;
+    bool running = true;
+    bool redrawNeeded = false;
+
+    // ---- 主线程 → 应用线程的状态交接 ----
+    // NativeActivity 的回调都在主线程，而窗口创建发生在
+    // ANativeActivity_onCreate **返回之后** —— 在那里同步等窗口会死锁。
+    // 所以应用跑在自己的线程上（与 NDK glue 同思路，但只要最小的一部分）：
+    // 主线程回调只改状态并 signal，应用线程醒来后派发命令。
+    pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
+    pthread_cond_t cond = PTHREAD_COND_INITIALIZER;
+    pthread_t thread = 0;
+    bool thread_started = false;
+    bool paused = false;
+    bool focused = false;
+    bool activity_paused = false;           // 已派发的暂停状态（去重）
+    bool activity_focused = false;          // 已派发的焦点状态（去重）
+    bool config_changed = false;
+    bool low_memory = false;
+    bool window_pending = false;              // 有新的窗口状态待处理
+    bool input_pending = false;              // 输入队列变了
+    bool rect_pending = false;
+    ANativeWindow* pending_window = nullptr;
+    AInputQueue* pending_input = nullptr;
+    ARect pending_rect{};
+};
+
+// 应用生命周期命令（与 NDK 的 APP_CMD_* 取值一致，省掉一次头文件依赖）
+enum : int32_t {
+    AINO_APP_CMD_INPUT_CHANGED = 1,
+    AINO_APP_CMD_INIT_WINDOW = 2,
+    AINO_APP_CMD_TERM_WINDOW = 3,
+    AINO_APP_CMD_WINDOW_RESIZED = 4,
+    AINO_APP_CMD_CONTENT_RECT_CHANGED = 5,
+    AINO_APP_CMD_GAINED_FOCUS = 7,
+    AINO_APP_CMD_LOST_FOCUS = 8,
+    AINO_APP_CMD_CONFIG_CHANGED = 12,
+    AINO_APP_CMD_LOW_MEMORY = 14,
+    AINO_APP_CMD_START = 10,
+    AINO_APP_CMD_RESUME = 11,
+    AINO_APP_CMD_SAVE_STATE = 13,
+    AINO_APP_CMD_PAUSE = 15,
+    AINO_APP_CMD_STOP = 16,
+    AINO_APP_CMD_DESTROY = 17,
+};
+
+// 全局胶水状态（NativeActivity 只有一窗一线程）
+inline AndroidApp*& android_app_ref() {
+    static AndroidApp* app = nullptr;
     return app;
 }
 
@@ -17564,7 +17630,7 @@ inline Window::Impl*& android_ime_owner() {
     return owner;
 }
 
-inline JNIEnv* android_jni_env(android_app* app) {
+inline JNIEnv* android_jni_env(AndroidApp* app) {
     if (!app || !app->activity || !app->activity->vm) return nullptr;
     JNIEnv* env = nullptr;
     if (app->activity->vm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6) == JNI_OK)
@@ -17577,7 +17643,7 @@ inline JNIEnv* android_jni_env(android_app* app) {
 // AinoImeView 的静态方法调用（attach / showIme / hideIme）。
 // 注意 FindClass 在 AttachCurrentThread 的原生线程上只查系统类加载器，
 // 找不到 APK 里的类 —— 必须经 Activity 的类加载器 loadClass。
-inline void android_ime_call(android_app* app, const char* method) {
+inline void android_ime_call(AndroidApp* app, const char* method) {
     JNIEnv* env = android_jni_env(app);
     if (!env) { android_diag("ime: no jni env"); return; }
     jclass activity_cls = env->GetObjectClass(app->activity->clazz);
@@ -17644,9 +17710,9 @@ namespace detail {
 
 struct AndroidState {
     Window::Impl* owner = nullptr;
-    android_app* app = nullptr;
+    AndroidApp* app = nullptr;
     ANativeWindow* surface = nullptr;   // TERM_WINDOW 到 INIT_WINDOW 之间为空
-    bool paused = false;                // APP_CMD_PAUSE 期间必须真停帧（后台耗电）
+    bool paused = false;                // AINO_APP_CMD_PAUSE 期间必须真停帧（后台耗电）
     int pw = 0, ph = 0;                 // surface 物理像素
     float device_scale = 1.0f;          // 密度 / 160（render_scale 之前的原始值）
     float render_scale = 1.0f;
@@ -18188,7 +18254,7 @@ inline void android_touch_end(AndroidState* s, bool cancel) {
     s->gesture_axis = 0;
 }
 
-inline int32_t android_handle_input(android_app* app, AInputEvent* e) {
+inline int32_t android_handle_input(AndroidApp* app, AInputEvent* e) {
     auto* s = static_cast<AndroidState*>(app->userData);
     if (!s || !s->owner) return 0;
     const int32_t type = AInputEvent_getType(e);
@@ -18250,44 +18316,44 @@ inline int32_t android_handle_input(android_app* app, AInputEvent* e) {
     return 0;
 }
 
-inline void android_handle_cmd(android_app* app, int32_t cmd) {
+inline void android_handle_cmd(AndroidApp* app, int32_t cmd) {
     // Window 还没构造（android_run 等窗口阶段）：只有 DESTROY 值得理会，
     // 它由 destroyRequested 体现，其余命令等窗口就绪后再来。
     auto* s = static_cast<AndroidState*>(app->userData);
     if (!s) return;
     Window::Impl* o = s->owner;
     switch (cmd) {
-        case APP_CMD_INIT_WINDOW:
+        case AINO_APP_CMD_INIT_WINDOW:
             if (app->window && app->window != s->surface) s->surface = app->window;
             android_surface_resized(s);
             o->need_frame = true;
             break;
-        case APP_CMD_TERM_WINDOW:
+        case AINO_APP_CMD_TERM_WINDOW:
             s->surface = nullptr;
             o->canvas.px = nullptr;      // render() 守卫见 surface 为空即跳过
             break;
-        case APP_CMD_WINDOW_RESIZED:
-        case APP_CMD_CONTENT_RECT_CHANGED:
+        case AINO_APP_CMD_WINDOW_RESIZED:
+        case AINO_APP_CMD_CONTENT_RECT_CHANGED:
             if (s->surface) android_surface_resized(s);
             break;
-        case APP_CMD_GAINED_FOCUS:
+        case AINO_APP_CMD_GAINED_FOCUS:
             o->need_frame = true;
             break;
-        case APP_CMD_LOST_FOCUS:
+        case AINO_APP_CMD_LOST_FOCUS:
             // 失焦清修饰键与按住状态（对齐桌面端 WM_KILLFOCUS / FocusOut 语义）
             for (int i = 0; i < KEY_COUNT; ++i) s->key_down[i] = false;
             for (int i = 0; i < 3; ++i) s->btn_down[i] = false;
             s->gesture_axis = 0;
             o->need_frame = true;
             break;
-        case APP_CMD_PAUSE:
+        case AINO_APP_CMD_PAUSE:
             s->paused = true;
             break;
-        case APP_CMD_RESUME:
+        case AINO_APP_CMD_RESUME:
             s->paused = false;
             o->need_frame = true;
             break;
-        case APP_CMD_DESTROY:
+        case AINO_APP_CMD_DESTROY:
             s->paused = true;
             s->surface = nullptr;
             o->canvas.px = nullptr;
@@ -18295,7 +18361,7 @@ inline void android_handle_cmd(android_app* app, int32_t cmd) {
             break;
         default: break;
     }
-    if (cmd != APP_CMD_PAUSE) s->content_render_next = true;
+    if (cmd != AINO_APP_CMD_PAUSE) s->content_render_next = true;
     o->wake_signal.notify();
 }
 
@@ -18331,22 +18397,37 @@ inline void android_feed_input(AndroidState* s) {
 
 // 驱动 glue 的 ALooper 源（cmd + input），把就绪的命令与输入事件全部处理掉。
 // timeout_ms = 0 不等待；<0 阻塞到有事件。
-inline void android_pump(android_app* app, int timeout_ms) {
-    for (;;) {
-        int events = 0;
-        android_poll_source* source = nullptr;
-        const int result = ALooper_pollOnce(timeout_ms, nullptr, &events,
-                                            reinterpret_cast<void**>(&source));
-        if (result < 0 || !source || !source->process) return;
-        source->process(app, source);
-        if (timeout_ms == 0) continue;   // 非阻塞：排干所有已就绪的源
-        return;                          // 阻塞后处理一个就够，剩下的交给下一轮
+// 输入队列处理：取事件 → 预派发 → 交给应用 → 结束事件
+inline void android_process_input(AndroidApp* app) {
+    if (!app->inputQueue) return;
+    AInputEvent* event = nullptr;
+    while (AInputQueue_getEvent(app->inputQueue, &event) >= 0) {
+        if (AInputQueue_preDispatchEvent(app->inputQueue, event)) continue;
+        int32_t handled = 0;
+        if (app->onInputEvent) handled = app->onInputEvent(app, event);
+        AInputQueue_finishEvent(app->inputQueue, event, handled);
     }
+}
+
+// 输入队列的 looper 回调
+inline int android_input_cb(int fd, int events, void* data) {
+    android_process_input(static_cast<AndroidApp*>(data));
+    return 1;
+}
+
+// 驱动 looper：处理输入队列（looper 上注册的回调）与 aino 自己挂的 fd。
+// timeout_ms = 0 不等待；<0 阻塞到有事件。
+inline void android_pump(AndroidApp* app, int timeout_ms) {
+    if (!app || !app->looper) return;
+    // 输入队列挂在 looper 上时会唤醒；这里主动轮询一次队列以确保不漏
+    android_process_input(app);
+    if (timeout_ms == 0) return;
+    ALooper_pollOnce(timeout_ms, nullptr, nullptr, nullptr);
 }
 
 inline void android_create(Window* self, const WindowConfig& cfg) {
     Window::Impl* o = self->impl;
-    android_app* app = android_app_ref();
+    detail::AndroidApp* app = android_app_ref();
     if (!app) {
         android_trace("android_create: 不在 android_run 内，无法创建窗口");
         return;   // ok() == false
@@ -18643,29 +18724,288 @@ std::string Window::clipboard() const {
 //  入口胶水：把 android_main 的控制流接到这里
 // -----------------------------------------------------------------------------
 // 用法（见 examples/mobile_gallery.cpp）：
-//     void demo_main(android_app* app);   // 内部构造 Window 并 run()
+//     void demo_main(AndroidApp* app);   // 内部构造 Window 并 run()
 //     AINO_ANDROID_MAIN(demo_main);
-inline void android_run(android_app* app, const std::function<void(android_app*)>& body) {
-    detail::android_app_ref() = app;
-    // 等 INIT_WINDOW 或 DESTROY。glue 已把 cmd/input 两个源挂到 app->looper，
-    // 这里只驱动它们；userData 还没挂 AndroidState，命令回调会自行忽略。
-    while (!app->destroyRequested && !app->window) {
-        int events = 0;
-        android_poll_source* source = nullptr;
-        const int result = ALooper_pollOnce(-1, nullptr, &events,
-                                            reinterpret_cast<void**>(&source));
-        if (result >= 0 && source && source->process) source->process(app, source);
-    }
-    if (!app->destroyRequested && app->window) body(app);
-    // body 返回即销毁流程收尾：DESTROY 命令已把 Window::running 置假、run() 退出。
-    // Activity 重建（转屏且 manifest 未拦截 configChanges）会重新进 android_main，
-    // 本函数可重入。
-    detail::android_app_ref() = nullptr;
+namespace detail {
+// -----------------------------------------------------------------------------
+//  最小 NativeActivity 胶水
+//
+//  NDK 的 native_app_glue（sources/android/native_app_glue）要**编进应用**，
+//  与"只分发 aino.hpp"的约定冲突。这里自带一份最小实现：
+//
+//    - 框架的回调都在**主线程**，而窗口在 ANativeActivity_onCreate 返回之后
+//      才创建 —— 那里同步等窗口会死锁。所以应用跑在自己的线程上（与 glue
+//      同思路，只保留必要的一半）：主线程回调只改状态并 signal，应用线程
+//      醒来后派发命令、跑用户代码。
+//    - 只保留 aino 用到的能力：窗口创建/销毁/尺寸变化、输入队列、配置变化、
+//      前后台、内容矩形；saved-state / 内存回调等不实现。
+//
+//  字段名与 NDK 的 android_app 保持同名同义，便于对照与迁移。
+// -----------------------------------------------------------------------------
+
+// 主线程 → 应用线程的状态交接
+inline void android_signal(AndroidApp* app) {
+    if (!app) return;
+    pthread_mutex_lock(&app->mutex);
+    pthread_cond_broadcast(&app->cond);
+    pthread_mutex_unlock(&app->mutex);
 }
 
-/** @brief 把 `void fn(android_app*)` 挂成 NativeActivity 入口（aino_android 模块名对应）。 */
+inline void android_glue_window_created(ANativeActivity* activity, ANativeWindow* window) {
+    AndroidApp* app = android_app_ref();
+    if (!app) return;
+    pthread_mutex_lock(&app->mutex);
+    app->pending_window = window;
+    app->window_pending = true;
+    pthread_mutex_unlock(&app->mutex);
+    android_signal(app);
+}
+
+inline void android_glue_window_destroyed(ANativeActivity* activity, ANativeWindow* window) {
+    AndroidApp* app = android_app_ref();
+    if (!app) return;
+    pthread_mutex_lock(&app->mutex);
+    app->pending_window = nullptr;
+    app->window_pending = true;
+    pthread_mutex_unlock(&app->mutex);
+    android_signal(app);
+}
+
+inline void android_glue_window_resized(ANativeActivity* activity, ANativeWindow* window) {
+    AndroidApp* app = android_app_ref();
+    if (!app) return;
+    pthread_mutex_lock(&app->mutex);
+    app->window_pending = true;
+    pthread_mutex_unlock(&app->mutex);
+    android_signal(app);
+}
+
+inline void android_glue_content_rect(ANativeActivity* activity, const ARect* rect) {
+    AndroidApp* app = android_app_ref();
+    if (!app) return;
+    pthread_mutex_lock(&app->mutex);
+    app->pending_rect = *rect;
+    app->rect_pending = true;
+    pthread_mutex_unlock(&app->mutex);
+    android_signal(app);
+}
+
+inline void android_glue_config_changed(ANativeActivity* activity) {
+    AndroidApp* app = android_app_ref();
+    if (!app) return;
+    pthread_mutex_lock(&app->mutex);
+    app->config_changed = true;
+    pthread_mutex_unlock(&app->mutex);
+    android_signal(app);
+}
+
+inline void android_glue_input_created(ANativeActivity* activity, AInputQueue* queue) {
+    AndroidApp* app = android_app_ref();
+    if (!app) return;
+    pthread_mutex_lock(&app->mutex);
+    app->pending_input = queue;
+    app->input_pending = true;
+    pthread_mutex_unlock(&app->mutex);
+    android_signal(app);
+}
+
+inline void android_glue_input_destroyed(ANativeActivity* activity, AInputQueue* queue) {
+    AndroidApp* app = android_app_ref();
+    if (!app) return;
+    pthread_mutex_lock(&app->mutex);
+    if (app->pending_input == queue) app->pending_input = nullptr;
+    app->input_pending = true;
+    pthread_mutex_unlock(&app->mutex);
+    android_signal(app);
+}
+
+inline void android_glue_resume(ANativeActivity* activity) {
+    AndroidApp* app = android_app_ref();
+    if (!app) return;
+    pthread_mutex_lock(&app->mutex);
+    app->paused = false;
+    pthread_mutex_unlock(&app->mutex);
+    android_signal(app);
+}
+
+inline void android_glue_pause(ANativeActivity* activity) {
+    AndroidApp* app = android_app_ref();
+    if (!app) return;
+    pthread_mutex_lock(&app->mutex);
+    app->paused = true;
+    pthread_mutex_unlock(&app->mutex);
+    android_signal(app);
+}
+
+inline void android_glue_start(ANativeActivity* activity) { android_signal(android_app_ref()); }
+inline void android_glue_stop(ANativeActivity* activity) { android_signal(android_app_ref()); }
+
+inline void android_glue_destroy(ANativeActivity* activity) {
+    AndroidApp* app = android_app_ref();
+    if (!app) return;
+    pthread_mutex_lock(&app->mutex);
+    app->destroyRequested = true;
+    app->running = false;
+    pthread_mutex_unlock(&app->mutex);
+    android_signal(app);
+}
+
+inline void android_glue_focus(ANativeActivity* activity, int focused) {
+    AndroidApp* app = android_app_ref();
+    if (!app) return;
+    pthread_mutex_lock(&app->mutex);
+    app->focused = focused != 0;
+    pthread_mutex_unlock(&app->mutex);
+    android_signal(app);
+}
+
+inline void android_glue_low_memory(ANativeActivity* activity) {
+    AndroidApp* app = android_app_ref();
+    if (!app) return;
+    pthread_mutex_lock(&app->mutex);
+    app->low_memory = true;
+    pthread_mutex_unlock(&app->mutex);
+    android_signal(app);
+}
+
+inline void android_glue_redraw(ANativeActivity* activity, ANativeWindow* window) {
+    AndroidApp* app = android_app_ref();
+    if (app) app->redrawNeeded = true;
+}
+
+// 把主线程交接过来的状态翻译成 aino 命令（应用线程调用）
+inline void android_dispatch_pending(AndroidApp* app) {
+    bool have_window = false, have_input = false, have_rect = false;
+    bool config_changed = false, low_memory = false, paused = false, focused = false;
+    ANativeWindow* window = nullptr;
+    AInputQueue* input = nullptr;
+    ARect rect{};
+    pthread_mutex_lock(&app->mutex);
+    have_window = app->window_pending;
+    have_input = app->input_pending;
+    have_rect = app->rect_pending;
+    config_changed = app->config_changed;
+    low_memory = app->low_memory;
+    paused = app->paused;
+    focused = app->focused;
+    window = app->pending_window;
+    input = app->pending_input;
+    rect = app->pending_rect;
+    app->window_pending = app->input_pending = app->rect_pending = false;
+    app->config_changed = app->low_memory = false;
+    pthread_mutex_unlock(&app->mutex);
+
+    // 输入队列换绑要在应用线程做
+    if (have_input) {
+        if (app->inputQueue) AInputQueue_detachLooper(app->inputQueue);
+        app->inputQueue = input;
+        if (input) AInputQueue_attachLooper(input, app->looper, 1, android_input_cb, app);
+        if (app->onAppCmd) app->onAppCmd(app, AINO_APP_CMD_INPUT_CHANGED);
+    }
+    if (have_window) {
+        app->window = window;
+        if (app->onAppCmd)
+            app->onAppCmd(app, window ? AINO_APP_CMD_INIT_WINDOW : AINO_APP_CMD_TERM_WINDOW);
+    }
+    if (have_rect) {
+        app->contentRect = rect;
+        if (app->onAppCmd) app->onAppCmd(app, AINO_APP_CMD_CONTENT_RECT_CHANGED);
+    }
+    if (config_changed && app->onAppCmd) app->onAppCmd(app, AINO_APP_CMD_CONFIG_CHANGED);
+    if (low_memory && app->onAppCmd) app->onAppCmd(app, AINO_APP_CMD_LOW_MEMORY);
+    if (paused != app->activity_paused && app->onAppCmd)
+        app->onAppCmd(app, paused ? AINO_APP_CMD_PAUSE : AINO_APP_CMD_RESUME);
+    app->activity_paused = paused;
+    if (focused != app->activity_focused && app->onAppCmd)
+        app->onAppCmd(app, focused ? AINO_APP_CMD_GAINED_FOCUS : AINO_APP_CMD_LOST_FOCUS);
+    app->activity_focused = focused;
+}
+
+// 用户入口（由 AINO_ANDROID_MAIN 宏定义）：C 链接名
+extern "C" void android_main(AndroidApp* app);
+
+// 应用入口：等窗口就绪后调用 body。
+// body 在**应用线程**上执行（aino 的 UI 线程 = 应用线程）。
+inline void android_run(AndroidApp* app, const std::function<void(AndroidApp*)>& body) {
+    android_app_ref() = app;
+    while (!app->destroyRequested && !app->window && app->running) {
+        struct timespec ts;
+        clock_gettime(CLOCK_REALTIME, &ts);
+        ts.tv_nsec += 20 * 1000 * 1000;
+        if (ts.tv_nsec >= 1000000000) { ts.tv_sec += 1; ts.tv_nsec -= 1000000000; }
+        pthread_mutex_lock(&app->mutex);
+        if (!app->window_pending && !app->destroyRequested && app->running)
+            pthread_cond_timedwait(&app->cond, &app->mutex, &ts);
+        pthread_mutex_unlock(&app->mutex);
+        android_dispatch_pending(app);
+    }
+    if (!app->destroyRequested && app->window) body(app);
+    android_app_ref() = nullptr;
+}
+
+// 应用线程：等窗口就绪 → 派发生命周期命令 → 跑用户代码
+inline void* android_thread_entry(void* param) {
+    AndroidApp* app = static_cast<AndroidApp*>(param);
+    app->looper = ALooper_prepare(ALOOPER_PREPARE_ALLOW_NON_CALLBACKS);
+    while (!app->destroyRequested && !app->window && app->running) {
+        struct timespec ts;
+        clock_gettime(CLOCK_REALTIME, &ts);
+        ts.tv_nsec += 20 * 1000 * 1000;
+        if (ts.tv_nsec >= 1000000000) { ts.tv_sec += 1; ts.tv_nsec -= 1000000000; }
+        pthread_mutex_lock(&app->mutex);
+        if (!app->window_pending && !app->destroyRequested && app->running)
+            pthread_cond_timedwait(&app->cond, &app->mutex, &ts);
+        pthread_mutex_unlock(&app->mutex);
+        android_dispatch_pending(app);   // 期间的输入队列/配置变化先派发
+    }
+    if (!app->destroyRequested && app->window) android_main(app);
+    return nullptr;
+}
+
+// NativeActivity 入口：框架用 dlsym 在应用的 .so 里找
+// "ANativeActivity_onCreate"，找到就回调它 —— 符号必须导出。
+extern "C" JNIEXPORT void JNICALL
+ANativeActivity_onCreate(ANativeActivity* activity, void* savedState, size_t savedStateSize) {
+    (void)savedState;
+    (void)savedStateSize;
+    static AndroidApp app;          // NativeActivity 只有一窗一线程
+    app.activity = activity;
+    app.config = AConfiguration_new();
+    android_app_ref() = &app;
+
+    activity->callbacks->onStart = android_glue_start;
+    activity->callbacks->onResume = android_glue_resume;
+    activity->callbacks->onPause = android_glue_pause;
+    activity->callbacks->onStop = android_glue_stop;
+    activity->callbacks->onDestroy = android_glue_destroy;
+    activity->callbacks->onWindowFocusChanged = android_glue_focus;
+    activity->callbacks->onNativeWindowCreated = android_glue_window_created;
+    activity->callbacks->onNativeWindowDestroyed = android_glue_window_destroyed;
+    activity->callbacks->onNativeWindowResized = android_glue_window_resized;
+    activity->callbacks->onNativeWindowRedrawNeeded = android_glue_redraw;
+    activity->callbacks->onContentRectChanged = android_glue_content_rect;
+    activity->callbacks->onConfigurationChanged = android_glue_config_changed;
+    activity->callbacks->onInputQueueCreated = android_glue_input_created;
+    activity->callbacks->onInputQueueDestroyed = android_glue_input_destroyed;
+    activity->callbacks->onLowMemory = android_glue_low_memory;
+
+    // 应用跑在自己的线程上：主线程必须尽快返回，框架才能继续派发窗口
+    // 创建、输入队列等回调（否则死锁）。
+    app.thread_started = true;
+    if (pthread_create(&app.thread, nullptr, android_thread_entry, &app) != 0)
+        android_diag("pthread_create 失败：应用无法启动");
+}
+
+} // namespace detail
+
+/** @brief 把 `void fn(AndroidApp*)` 挂成 NativeActivity 入口。
+ *  入口符号名固定为 android_main —— NativeActivity 的库名由 manifest 的
+ *  android.app.lib_name 决定，应用把 .so 命名为 main 即可；
+ *  ANativeActivity_onCreate（见上）会调用它。 */
 #define AINO_ANDROID_MAIN(fn) \
-    void android_main(struct android_app* app) { aino::android_run(app, fn); }
+    extern "C" JNIEXPORT void android_main(struct aino::detail::AndroidApp* app) { \
+        aino::detail::android_run(app, fn); \
+    }
 
 #endif // AINO_PLATFORM_ANDROID
 

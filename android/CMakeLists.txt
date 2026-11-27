@@ -3,7 +3,8 @@
 #
 #  产物：libmain.so（ARM64）
 #    - examples/mobile_gallery.cpp  唯一的 AINO_IMPLEMENTATION 编译单元
-#    - native_app_glue              NDK 自带，驱动 android_main 的 ALooper
+#                                   （自带最小 NativeActivity 胶水，无需 NDK 的
+#                                    native_app_glue.c）
 #    - FreeType                     构建时下载（见下），字形光栅化
 #
 #  FreeType 不入仓库：默认用 FetchContent 在首次配置时下载官方源码包
@@ -21,18 +22,6 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_C_STANDARD 11)
 
 set(AINO_ROOT ${CMAKE_CURRENT_LIST_DIR}/..)
-
-# 本仓库相对 NDK 的 native_app_glue 路径：优先用命令行 GLUE_DIR，
-# 其次读环境变量 ANDROID_NDK_HOME / ANDROID_NDK_ROOT。
-if(NOT GLUE_DIR)
-    if(DEFINED ENV{ANDROID_NDK_HOME})
-        set(GLUE_DIR "$ENV{ANDROID_NDK_HOME}/sources/android/native_app_glue")
-    elseif(DEFINED ENV{ANDROID_NDK_ROOT})
-        set(GLUE_DIR "$ENV{ANDROID_NDK_ROOT}/sources/android/native_app_glue")
-    else()
-        message(FATAL_ERROR "需要 GLUE_DIR=<NDK>/sources/android/native_app_glue（build_apk.py 会自动传）")
-    endif()
-endif()
 
 # ---- 获取 FreeType 源码（2.13.3，FTL 许可）----
 set(AINO_FREETYPE_URL "https://download.savannah.gnu.org/releases/freetype/freetype-2.13.3.tar.gz"
@@ -55,7 +44,6 @@ endif()
 
 add_library(main SHARED
     ${AINO_ROOT}/examples/mobile_gallery.cpp
-    ${GLUE_DIR}/android_native_app_glue.c
     # FreeType 最小闭包：base 拼合层 + TT/CFF/SFNT/灰度光栅/PS 名称
     # （CFF 必需：AOSP 的 NotoSansCJK.ttc 是 CFF 轮廓，缺了中文变豆腐）
     ${FT_SOURCE_DIR}/src/base/ftbase.c
@@ -74,7 +62,6 @@ add_library(main SHARED
 )
 
 target_include_directories(main PRIVATE
-    ${GLUE_DIR}
     ${FT_SOURCE_DIR}/include
     ${CMAKE_CURRENT_LIST_DIR}/app    # ftmodule_android.h / ftoptions_android.h
 )
