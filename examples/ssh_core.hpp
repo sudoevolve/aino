@@ -2180,15 +2180,14 @@ struct Cell {
     uint32_t fg = 0xFFFFFFFFu; // 0..255 = 调色板下标，否则 = 0x1000000|rgb
     uint32_t bg = 0xFFFFFFFEu; // 0xFFFFFFFE = 默认底色
     uint8_t attr = 0;
-    uint8_t combining_count = 0;
-    // 常规格子不分配；每格最多四个附加码点，限制不可信终端输出的内存。
-    std::array<uint32_t, 4> combining{};
+    // 按输入长度保存组合序列，避免静默截断长字素簇。
+    std::vector<uint32_t> combining;
 };
 
 inline void append_cell_text(std::string& out, const Cell& cell) {
     if (!cell.ch) return;
     append_utf8(out, cell.ch);
-    for (size_t i = 0; i < cell.combining_count; ++i) append_utf8(out, cell.combining[i]);
+    for (uint32_t cp : cell.combining) append_utf8(out, cp);
 }
 
 enum : uint8_t {
@@ -2556,8 +2555,7 @@ inline void Terminal::put_cp(uint32_t cp) {
             int at = wrap_pending_ ? cx_ : cx_ - 1;
             if (at > 0 && row[size_t(at)].ch == 0) --at;
             auto& cell = row[size_t(at)];
-            if (cell.ch && cell.combining_count < cell.combining.size())
-                cell.combining[cell.combining_count++] = cp;
+            if (cell.ch) cell.combining.push_back(cp);
         }
         return;
     }
@@ -3073,7 +3071,7 @@ inline std::string Terminal::line_text(int abs_line) const {
         if (c.ch == 0)
             continue; // 全角右半格
         append_cell_text(out, c);
-        if (c.ch != ' ' || c.combining_count)
+        if (c.ch != ' ' || !c.combining.empty())
             keep = out.size();
     }
     out.resize(keep);

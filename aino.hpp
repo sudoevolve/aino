@@ -1527,6 +1527,184 @@ inline size_t utf8_byte_offset(const std::string& s, int idx) {
     return i;
 }
 
+inline bool unicode_in_range(uint32_t cp, uint32_t first, uint32_t last) {
+    return cp >= first && cp <= last;
+}
+inline bool unicode_grapheme_extend(uint32_t cp) {
+    return unicode_in_range(cp, 0x0300, 0x036F) || unicode_in_range(cp, 0x0483, 0x0489)
+        || unicode_in_range(cp, 0x0591, 0x05BD) || cp == 0x05BF
+        || unicode_in_range(cp, 0x05C1, 0x05C2) || unicode_in_range(cp, 0x05C4, 0x05C5)
+        || cp == 0x05C7 || unicode_in_range(cp, 0x0610, 0x061A)
+        || unicode_in_range(cp, 0x064B, 0x065F) || cp == 0x0670
+        || unicode_in_range(cp, 0x06D6, 0x06ED) || cp == 0x0711
+        || unicode_in_range(cp, 0x0730, 0x074A) || unicode_in_range(cp, 0x07A6, 0x07B0)
+        || unicode_in_range(cp, 0x0816, 0x082D) || unicode_in_range(cp, 0x0859, 0x085B)
+        || unicode_in_range(cp, 0x08D3, 0x0902) || unicode_in_range(cp, 0x093A, 0x093C)
+        || unicode_in_range(cp, 0x0941, 0x0948) || cp == 0x094D
+        || unicode_in_range(cp, 0x0951, 0x0957) || unicode_in_range(cp, 0x0962, 0x0963)
+        || unicode_in_range(cp, 0x0981, 0x0981) || cp == 0x09BC
+        || unicode_in_range(cp, 0x09C1, 0x09C4) || cp == 0x09CD
+        || unicode_in_range(cp, 0x0A01, 0x0A02) || cp == 0x0A3C
+        || unicode_in_range(cp, 0x0A41, 0x0A51) || cp == 0x0A4D
+        || unicode_in_range(cp, 0x0ABC, 0x0ACD) || unicode_in_range(cp, 0x0B3C, 0x0B4D)
+        || unicode_in_range(cp, 0x0C3E, 0x0C56) || unicode_in_range(cp, 0x0D3B, 0x0D4D)
+        || unicode_in_range(cp, 0x0E31, 0x0E4E) || unicode_in_range(cp, 0x0F18, 0x0FBC)
+        || unicode_in_range(cp, 0x102D, 0x103E) || unicode_in_range(cp, 0x135D, 0x135F)
+        || unicode_in_range(cp, 0x1712, 0x1734) || unicode_in_range(cp, 0x17B4, 0x17D3)
+        || unicode_in_range(cp, 0x180B, 0x180D) || unicode_in_range(cp, 0x1885, 0x1886)
+        || unicode_in_range(cp, 0x1AB0, 0x1AFF) || unicode_in_range(cp, 0x1DC0, 0x1DFF)
+        || unicode_in_range(cp, 0x20D0, 0x20FF) || unicode_in_range(cp, 0xFE00, 0xFE0F)
+        || unicode_in_range(cp, 0xFE20, 0xFE2F) || unicode_in_range(cp, 0x1F3FB, 0x1F3FF)
+        || unicode_in_range(cp, 0xE0100, 0xE01EF) || unicode_in_range(cp, 0xE0020, 0xE007F)
+        || cp == 0x200C;
+}
+inline bool unicode_grapheme_spacing_mark(uint32_t cp) {
+    return cp == 0x0903 || unicode_in_range(cp, 0x093B, 0x0940)
+        || unicode_in_range(cp, 0x0949, 0x094C) || unicode_in_range(cp, 0x0982, 0x0983)
+        || unicode_in_range(cp, 0x09BE, 0x09C0) || unicode_in_range(cp, 0x09C7, 0x09C8)
+        || unicode_in_range(cp, 0x09CB, 0x09CC) || unicode_in_range(cp, 0x0A3E, 0x0A40)
+        || unicode_in_range(cp, 0x0ABE, 0x0AC0) || unicode_in_range(cp, 0x0AC9, 0x0ACC)
+        || unicode_in_range(cp, 0x0B3E, 0x0B40) || unicode_in_range(cp, 0x0B47, 0x0B4C)
+        || unicode_in_range(cp, 0x0BBE, 0x0BCC) || unicode_in_range(cp, 0x0C01, 0x0C03)
+        || unicode_in_range(cp, 0x0C41, 0x0C44) || unicode_in_range(cp, 0x0D3E, 0x0D4C)
+        || unicode_in_range(cp, 0x0F3E, 0x0F3F) || unicode_in_range(cp, 0x102B, 0x102C)
+        || unicode_in_range(cp, 0x17B6, 0x17C8) || unicode_in_range(cp, 0x1A19, 0x1A1B);
+}
+inline bool unicode_grapheme_prepend(uint32_t cp) {
+    return unicode_in_range(cp, 0x0600, 0x0605) || cp == 0x06DD || cp == 0x070F
+        || cp == 0x0890 || cp == 0x0891 || cp == 0x08E2 || cp == 0x0D4E
+        || cp == 0x110BD || cp == 0x110CD || unicode_in_range(cp, 0x111C2, 0x111C3)
+        || unicode_in_range(cp, 0x11A3A, 0x11A3E);
+}
+inline bool unicode_grapheme_ri(uint32_t cp) { return unicode_in_range(cp, 0x1F1E6, 0x1F1FF); }
+inline bool unicode_extended_pictographic(uint32_t cp) {
+    return unicode_in_range(cp, 0x1F000, 0x1FAFF) || unicode_in_range(cp, 0x2600, 0x27BF)
+        || unicode_in_range(cp, 0x2300, 0x23FF);
+}
+inline bool unicode_grapheme_control(uint32_t cp) {
+    return cp == '\r' || cp == '\n' || cp < 0x20 || unicode_in_range(cp, 0x7F, 0x9F)
+        || cp == 0x2028 || cp == 0x2029;
+}
+inline bool unicode_hangul_l(uint32_t cp) {
+    return unicode_in_range(cp, 0x1100, 0x115F) || unicode_in_range(cp, 0xA960, 0xA97C);
+}
+inline bool unicode_hangul_v(uint32_t cp) {
+    return unicode_in_range(cp, 0x1160, 0x11A7) || unicode_in_range(cp, 0xD7B0, 0xD7C6);
+}
+inline bool unicode_hangul_t(uint32_t cp) {
+    return unicode_in_range(cp, 0x11A8, 0x11FF) || unicode_in_range(cp, 0xD7CB, 0xD7FB);
+}
+inline bool unicode_hangul_lv(uint32_t cp) {
+    return unicode_in_range(cp, 0xAC00, 0xD7A3) && ((cp - 0xAC00) % 28u == 0);
+}
+inline bool unicode_hangul_lvt(uint32_t cp) {
+    return unicode_in_range(cp, 0xAC00, 0xD7A3) && ((cp - 0xAC00) % 28u != 0);
+}
+inline bool unicode_grapheme_virama(uint32_t cp) {
+    switch (cp) {
+    case 0x094D: case 0x09CD: case 0x0A4D: case 0x0ACD: case 0x0B4D: case 0x0BCD:
+    case 0x0C4D: case 0x0CCD: case 0x0D3B: case 0x0D3C: case 0x0D4D: case 0x0DCA:
+    case 0x1039: case 0x17D2: case 0x1A60: case 0x1B44: case 0xA806: case 0xA8C4:
+    case 0xA953: case 0xAAF6: case 0xABED: case 0x10A3F: case 0x11046: case 0x1107F:
+    case 0x11133: case 0x111C0: case 0x11235: case 0x1134D: case 0x11442: case 0x114C2:
+    case 0x115BF: case 0x1163F: case 0x116B6: case 0x1172B: case 0x11839: case 0x1193D:
+    case 0x119E0: case 0x11A34: case 0x11A47: case 0x11A99: case 0x11C3F: case 0x11D44:
+    case 0x11D45: case 0x11D97: return true;
+    default: return false;
+    }
+}
+
+struct GraphemeMap {
+    std::vector<uint32_t> codepoints;
+    std::vector<size_t> byte_offsets;
+    std::vector<size_t> boundaries;
+
+    explicit GraphemeMap(const std::string& text) {
+        byte_offsets.push_back(0);
+        size_t byte = 0;
+        while (byte < text.size()) {
+            uint32_t cp = 0;
+            const int n = utf8_decode_n(text.c_str() + byte, text.size() - byte, &cp);
+            byte += size_t(std::max(n, 1));
+            codepoints.push_back(cp);
+            byte_offsets.push_back(byte);
+        }
+        boundaries.push_back(0);
+        for (size_t i = 1; i < codepoints.size(); ++i) {
+            const uint32_t prev = codepoints[i - 1], cur = codepoints[i];
+            bool split = true;
+            if (prev == '\r' && cur == '\n') split = false;
+            else if (unicode_grapheme_control(prev) || unicode_grapheme_control(cur)) split = true;
+            else if (unicode_hangul_l(prev) && (unicode_hangul_l(cur) || unicode_hangul_v(cur)
+                     || unicode_hangul_lv(cur) || unicode_hangul_lvt(cur))) split = false;
+            else if ((unicode_hangul_lv(prev) || unicode_hangul_v(prev))
+                     && (unicode_hangul_v(cur) || unicode_hangul_t(cur))) split = false;
+            else if ((unicode_hangul_lvt(prev) || unicode_hangul_t(prev)) && unicode_hangul_t(cur)) split = false;
+            else if (unicode_grapheme_extend(cur) || cur == 0x200D || unicode_grapheme_spacing_mark(cur)) split = false;
+            else if (unicode_grapheme_prepend(prev)) split = false;
+            else if (prev == 0x200D && unicode_extended_pictographic(cur)) {
+                size_t j = i - 1;
+                while (j > 0 && unicode_grapheme_extend(codepoints[j - 1])) --j;
+                if (j > 0 && unicode_extended_pictographic(codepoints[j - 1])) split = false;
+            } else if (unicode_grapheme_ri(prev) && unicode_grapheme_ri(cur)) {
+                size_t count = 0, j = i;
+                while (j > 0 && unicode_grapheme_ri(codepoints[j - 1])) { ++count; --j; }
+                split = (count % 2u) == 0u;
+            } else if (unicode_grapheme_virama(prev)) {
+                split = false;
+            } else {
+                size_t j = i;
+                while (j > 0 && unicode_grapheme_extend(codepoints[j - 1])) --j;
+                if (j > 0 && unicode_grapheme_virama(codepoints[j - 1])) split = false;
+            }
+            if (split) boundaries.push_back(i);
+        }
+        if (boundaries.back() != codepoints.size()) boundaries.push_back(codepoints.size());
+    }
+
+    int count() const { return int(boundaries.size()) - 1; }
+    size_t codepoint_offset(int unit) const {
+        return boundaries[size_t(std::clamp(unit, 0, count()))];
+    }
+    size_t byte_offset(int unit) const { return byte_offsets[codepoint_offset(unit)]; }
+    int snap_codepoint(int cp, bool round_up = false) const {
+        return int(codepoint_offset(unit_from_codepoint(cp, round_up)));
+    }
+    int previous_codepoint(int cp) const {
+        const int unit = unit_from_codepoint(cp);
+        return int(codepoint_offset(cp == int(codepoint_offset(unit)) ? unit - 1 : unit));
+    }
+    int next_codepoint(int cp) const {
+        const int unit = unit_from_codepoint(cp, true);
+        return int(codepoint_offset(cp == int(codepoint_offset(unit)) ? unit + 1 : unit));
+    }
+    int unit_from_codepoint(int cp, bool round_up = false) const {
+        cp = std::clamp(cp, 0, int(codepoints.size()));
+        const auto it = std::lower_bound(boundaries.begin(), boundaries.end(), size_t(cp));
+        const int hi = int(it - boundaries.begin());
+        if (it != boundaries.end() && *it == size_t(cp)) return hi;
+        return round_up ? hi : std::max(0, hi - 1);
+    }
+    int unit_from_byte(size_t byte, bool round_up = false) const {
+        const auto it = std::lower_bound(byte_offsets.begin(), byte_offsets.end(), byte);
+        return unit_from_codepoint(int(it - byte_offsets.begin()), round_up);
+    }
+};
+
+inline int utf8_grapheme_count(const std::string& text) { return GraphemeMap(text).count(); }
+inline size_t utf8_grapheme_byte_offset(const std::string& text, int unit) {
+    return GraphemeMap(text).byte_offset(unit);
+}
+inline int utf8_snap_grapheme(const std::string& text, int cp, bool round_up = false) {
+    return GraphemeMap(text).snap_codepoint(cp, round_up);
+}
+inline int utf8_previous_grapheme(const std::string& text, int cp) {
+    return GraphemeMap(text).previous_codepoint(cp);
+}
+inline int utf8_next_grapheme(const std::string& text, int cp) {
+    return GraphemeMap(text).next_codepoint(cp);
+}
+
 // -----------------------------------------------------------------------------
 //  从字体文件里读家族名（sfnt 的 `name` 表）
 // -----------------------------------------------------------------------------
@@ -3721,6 +3899,11 @@ using detail::utf8_codepoints;
 using detail::utf8_from_codepoints;
 using detail::utf8_count;
 using detail::utf8_byte_offset;
+using detail::utf8_grapheme_count;
+using detail::utf8_grapheme_byte_offset;
+using detail::utf8_snap_grapheme;
+using detail::utf8_previous_grapheme;
+using detail::utf8_next_grapheme;
 using detail::clampf;
 using detail::lerpf;
 
@@ -6914,7 +7097,7 @@ bool Ui::input(std::string* value, const Rect& box, const Style& st) {
         // 光标定位（单击 / 拖拽 / 双击选词 / 三击全选 / Shift 扩选）
         if (impl->input.pressed[0] && in.hovered) {
             const float lx = impl->input.mouse.x - (box.x + pad);
-            impl->caret = detail::caret_from_x(*this, hit_text, lx, fs, 400);
+            impl->caret = utf8_snap_grapheme(*value, detail::caret_from_x(*this, hit_text, lx, fs, 400));
             const std::vector<uint32_t> cps = utf8_codepoints(*value);
             if (impl->input.click_count >= 3) {
                 impl->sel_anchor = 0;
@@ -6922,8 +7105,8 @@ bool Ui::input(std::string* value, const Rect& box, const Style& st) {
             } else if (impl->input.click_count == 2) {
                 int a = 0, b = 0;
                 detail::word_span(cps, impl->caret, &a, &b);
-                impl->sel_anchor = a;
-                impl->caret = b;
+                impl->sel_anchor = utf8_snap_grapheme(*value, a);
+                impl->caret = utf8_snap_grapheme(*value, b, true);
             } else if (!impl->input.shift()) {
                 impl->sel_anchor = -1;
             }
@@ -6932,7 +7115,7 @@ bool Ui::input(std::string* value, const Rect& box, const Style& st) {
         if (impl->input.down[0] && in.hovered && impl->active == id) {
             const float lx = impl->input.mouse.x - (box.x + pad);
             const int before = impl->caret;
-            impl->caret = detail::caret_from_x(*this, hit_text, lx, fs, 400);
+            impl->caret = utf8_snap_grapheme(*value, detail::caret_from_x(*this, hit_text, lx, fs, 400));
             if (impl->caret != before && impl->sel_anchor < 0)
                 impl->sel_anchor = int(impl->flags[id * 31u + 7u]);
         }
@@ -6941,6 +7124,8 @@ bool Ui::input(std::string* value, const Rect& box, const Style& st) {
         int n_cp = utf8_count(*value);
         if (impl->caret > n_cp) impl->caret = n_cp;
         if (impl->caret < 0) impl->caret = 0;
+        impl->caret = utf8_snap_grapheme(*value, impl->caret);
+        if (impl->sel_anchor >= 0) impl->sel_anchor = utf8_snap_grapheme(*value, impl->sel_anchor);
 
         // ---- 撤销 / 重做 ----
         // Ctrl+Z 撤销，Ctrl+Shift+Z / Ctrl+Y 重做。和输入合并成一步的规则在
@@ -7000,9 +7185,10 @@ bool Ui::input(std::string* value, const Rect& box, const Style& st) {
                 }
             } else if (!delete_selection() && impl->caret > 0) {
                 std::vector<uint32_t> cps = utf8_codepoints(*value);
-                cps.erase(cps.begin() + (impl->caret - 1));
+                const int from = utf8_previous_grapheme(*value, impl->caret);
+                cps.erase(cps.begin() + from, cps.begin() + impl->caret);
                 *value = utf8_from_codepoints(cps, 0, cps.size());
-                impl->caret -= 1;
+                impl->caret = from;
                 changed = true;
             }
         }
@@ -7010,8 +7196,9 @@ bool Ui::input(std::string* value, const Rect& box, const Style& st) {
             edit_kind = detail::EDIT_DELETE;
             if (!delete_selection()) {
                 std::vector<uint32_t> cps = utf8_codepoints(*value);
-                if (impl->caret < int(cps.size())) {
-                    cps.erase(cps.begin() + impl->caret);
+                const int to = utf8_next_grapheme(*value, impl->caret);
+                if (impl->caret < int(cps.size()) && to > impl->caret) {
+                    cps.erase(cps.begin() + impl->caret, cps.begin() + to);
                     *value = utf8_from_codepoints(cps, 0, cps.size());
                     changed = true;
                 }
@@ -7022,12 +7209,12 @@ bool Ui::input(std::string* value, const Rect& box, const Style& st) {
             if (!kin.shift()) {
                 impl->caret = has_sel ? sel_from
                                       : (kin.ctrl_of(KEY_LEFT) ? detail::word_left(utf8_codepoints(*value), impl->caret)
-                                                               : std::max(0, impl->caret - 1));
+                                                               : utf8_previous_grapheme(*value, impl->caret));
                 impl->sel_anchor = -1;
             } else {
                 if (impl->sel_anchor < 0) impl->sel_anchor = has_sel ? sel_to : impl->caret;
                 impl->caret = kin.ctrl_of(KEY_LEFT) ? detail::word_left(utf8_codepoints(*value), impl->caret)
-                                                    : std::max(0, impl->caret - 1);
+                                                    : utf8_previous_grapheme(*value, impl->caret);
             }
             impl->caret_blink = 0.0f;
         }
@@ -7035,12 +7222,12 @@ bool Ui::input(std::string* value, const Rect& box, const Style& st) {
             if (!kin.shift()) {
                 impl->caret = has_sel ? sel_to
                                       : (kin.ctrl_of(KEY_RIGHT) ? detail::word_right(utf8_codepoints(*value), impl->caret)
-                                                                : std::min(n_cp, impl->caret + 1));
+                                                                : utf8_next_grapheme(*value, impl->caret));
                 impl->sel_anchor = -1;
             } else {
                 if (impl->sel_anchor < 0) impl->sel_anchor = has_sel ? sel_from : impl->caret;
                 impl->caret = kin.ctrl_of(KEY_RIGHT) ? detail::word_right(utf8_codepoints(*value), impl->caret)
-                                                     : std::min(n_cp, impl->caret + 1);
+                                                     : utf8_next_grapheme(*value, impl->caret);
             }
             impl->caret_blink = 0.0f;
         }
@@ -7119,6 +7306,9 @@ bool Ui::input(std::string* value, const Rect& box, const Style& st) {
         if (changed && !undone && *value != before_text)
             detail::edit_snapshot(impl, id, before_text, caret0, anchor0, edit_kind);
     }
+
+    impl->caret = utf8_snap_grapheme(*value, impl->caret);
+    if (impl->sel_anchor >= 0) impl->sel_anchor = utf8_snap_grapheme(*value, impl->sel_anchor);
 
     // ---------------- 绘制 ----------------
     const float t_hover = detail::animate_value(impl, id * 31u + 1u, (in.hovered && !focused) ? 1.0f : 0.0f, 18.0f);
@@ -8096,6 +8286,10 @@ bool Ui::textarea(std::string* value, const Rect& box, const Style& st) {
     const float need_h   = lh * float(lines.size());
     const float max_off  = std::max(0.0f, need_h - view_h);
     int   n_cp     = cp_base.back() + cps_n.back();
+    if (focused) {
+        impl->caret = utf8_snap_grapheme(*value, detail::clampi(impl->caret, 0, n_cp));
+        if (impl->sel_anchor >= 0) impl->sel_anchor = utf8_snap_grapheme(*value, impl->sel_anchor);
+    }
 
     if (max_off > 0.0f && in.hovered && std::fabs(impl->input.wheel) > 0.001f) {
         tscroll = detail::clampf(tscroll - impl->input.wheel * 40.0f, 0.0f, max_off);
@@ -8206,9 +8400,10 @@ bool Ui::textarea(std::string* value, const Rect& box, const Style& st) {
                 delete_span(detail::word_left(utf8_codepoints(*value), impl->caret), impl->caret);
             } else if (!delete_sel() && impl->caret > 0) {
                 std::vector<uint32_t> cps = utf8_codepoints(*value);
-                cps.erase(cps.begin() + (impl->caret - 1));
+                const int from = utf8_previous_grapheme(*value, impl->caret);
+                cps.erase(cps.begin() + from, cps.begin() + impl->caret);
                 *value = utf8_from_codepoints(cps, 0, cps.size());
-                impl->caret -= 1;
+                impl->caret = from;
                 changed = true;
             }
         }
@@ -8218,8 +8413,9 @@ bool Ui::textarea(std::string* value, const Rect& box, const Style& st) {
                 delete_span(impl->caret, detail::word_right(utf8_codepoints(*value), impl->caret));
             } else if (!delete_sel()) {
                 std::vector<uint32_t> cps = utf8_codepoints(*value);
-                if (impl->caret < int(cps.size())) {
-                    cps.erase(cps.begin() + impl->caret);
+                const int to = utf8_next_grapheme(*value, impl->caret);
+                if (impl->caret < int(cps.size()) && to > impl->caret) {
+                    cps.erase(cps.begin() + impl->caret, cps.begin() + to);
                     *value = utf8_from_codepoints(cps, 0, cps.size());
                     changed = true;
                 }
@@ -8235,12 +8431,12 @@ bool Ui::textarea(std::string* value, const Rect& box, const Style& st) {
             if (!kin.shift()) {
                 impl->caret = has_sel ? sel_from
                                       : (kin.ctrl() ? detail::word_left(utf8_codepoints(*value), impl->caret)
-                                                    : std::max(0, impl->caret - 1));
+                                                    : utf8_previous_grapheme(*value, impl->caret));
                 impl->sel_anchor = -1;
             } else {
                 if (impl->sel_anchor < 0) impl->sel_anchor = has_sel ? sel_to : impl->caret;
                 impl->caret = kin.ctrl() ? detail::word_left(utf8_codepoints(*value), impl->caret)
-                                         : std::max(0, impl->caret - 1);
+                                         : utf8_previous_grapheme(*value, impl->caret);
             }
             impl->caret_blink = 0.0f;
         }
@@ -8248,12 +8444,12 @@ bool Ui::textarea(std::string* value, const Rect& box, const Style& st) {
             if (!kin.shift()) {
                 impl->caret = has_sel ? sel_to
                                       : (kin.ctrl() ? detail::word_right(utf8_codepoints(*value), impl->caret)
-                                                    : std::min(n_cp, impl->caret + 1));
+                                                    : utf8_next_grapheme(*value, impl->caret));
                 impl->sel_anchor = -1;
             } else {
                 if (impl->sel_anchor < 0) impl->sel_anchor = has_sel ? sel_from : impl->caret;
                 impl->caret = kin.ctrl() ? detail::word_right(utf8_codepoints(*value), impl->caret)
-                                         : std::min(n_cp, impl->caret + 1);
+                                         : utf8_next_grapheme(*value, impl->caret);
             }
             impl->caret_blink = 0.0f;
         }
@@ -8319,6 +8515,8 @@ bool Ui::textarea(std::string* value, const Rect& box, const Style& st) {
 
         // 编辑完重新分行，否则下面的绘制还在用旧的 lines。
         // 行首偏移表也要一起重建 —— 光标定位、选区、视口跟随都读它。
+        impl->caret = utf8_snap_grapheme(*value, impl->caret);
+        if (impl->sel_anchor >= 0) impl->sel_anchor = utf8_snap_grapheme(*value, impl->sel_anchor);
         if (changed) rebuild_lines();
     }
 
@@ -10600,32 +10798,33 @@ bool Ui::combobox(const std::vector<std::string>& items, int* index,
     // ---- 键盘：搜索词 / 上下移动 / 回车 / Esc ----
     if (focused) {
         const Input& kin = impl->input;
-        impl->caret = detail::clampi(impl->caret, 0, utf8_count(query));
+        impl->caret = detail::clampi(impl->caret, 0, utf8_grapheme_count(query));
         if (!kin.text_input.empty()) {
-            const size_t offset = utf8_byte_offset(query, impl->caret);
+            const size_t offset = utf8_grapheme_byte_offset(query, impl->caret);
             query.insert(offset, kin.text_input);
-            impl->caret += utf8_count(kin.text_input);
+            const int inserted_cp = utf8_count(query.substr(0, offset + kin.text_input.size()));
+            impl->caret = detail::GraphemeMap(query).unit_from_codepoint(inserted_cp, true);
             impl->caret_blink = 0;
             repaint();
         }
         if (kin.key_hit(KEY_BACKSPACE) && impl->caret > 0) {
-            const size_t first = utf8_byte_offset(query, impl->caret - 1);
-            const size_t last = utf8_byte_offset(query, impl->caret);
+            const size_t first = utf8_grapheme_byte_offset(query, impl->caret - 1);
+            const size_t last = utf8_grapheme_byte_offset(query, impl->caret);
             query.erase(first, last - first);
             --impl->caret;
             impl->caret_blink = 0;
             repaint();
-        } else if (kin.key_hit(KEY_DELETE) && impl->caret < utf8_count(query)) {
-            const size_t first = utf8_byte_offset(query, impl->caret);
-            const size_t last = utf8_byte_offset(query, impl->caret + 1);
+        } else if (kin.key_hit(KEY_DELETE) && impl->caret < utf8_grapheme_count(query)) {
+            const size_t first = utf8_grapheme_byte_offset(query, impl->caret);
+            const size_t last = utf8_grapheme_byte_offset(query, impl->caret + 1);
             query.erase(first, last - first);
             impl->caret_blink = 0;
             repaint();
         }
         if (kin.key_hit(KEY_LEFT)) impl->caret = std::max(0, impl->caret - 1);
-        if (kin.key_hit(KEY_RIGHT)) impl->caret = std::min(utf8_count(query), impl->caret + 1);
+        if (kin.key_hit(KEY_RIGHT)) impl->caret = std::min(utf8_grapheme_count(query), impl->caret + 1);
         if (kin.key_hit(KEY_HOME)) impl->caret = 0;
-        if (kin.key_hit(KEY_END)) impl->caret = utf8_count(query);
+        if (kin.key_hit(KEY_END)) impl->caret = utf8_grapheme_count(query);
     }
 
     // ---- 过滤 ----
@@ -10673,8 +10872,8 @@ bool Ui::combobox(const std::vector<std::string>& items, int* index,
     const detail::Interact search_hit = detail::interact(impl, search_id, sr, true);
     if (search_hit.pressed) {
         detail::grab_focus(impl, search_id);
-        impl->caret = detail::caret_from_x(*this, query,
-            impl->input.mouse.x - (sr.x + 20.0f), fs, 400);
+        impl->caret = utf8_snap_grapheme(query, detail::caret_from_x(*this, query,
+            impl->input.mouse.x - (sr.x + 20.0f), fs, 400));
         impl->caret_blink = 0;
     }
     for (int r = 0; r < rows; ++r) {
@@ -10720,7 +10919,7 @@ bool Ui::combobox(const std::vector<std::string>& items, int* index,
         if (search_focused) {
             stroke_rect(sr, th_c.focus_ring, search_r, 1.0f);
             if (caret_visible) {
-                const std::string prefix = utf8_from_codepoints(utf8_codepoints(query_c), 0, size_t(caret));
+                const std::string prefix = query_c.substr(0, utf8_grapheme_byte_offset(query_c, caret));
                 const float caret_x = sr.x + 20.0f + text_width(prefix, fs, 400);
                 const float caret_h = std::max(line_height(fs), fs * 1.2f);
                 fill_rect({caret_x, sr.cy() - caret_h * .5f, 1.0f, caret_h}, th_c.tint, 0.0f);

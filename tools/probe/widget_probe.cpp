@@ -206,6 +206,19 @@ static void test_keyboard_focus() {
     check(ui.focused_id() == reinterpret_cast<void*>(uintptr_t(first_id)), "Shift+Tab 反向遍历");
 }
 
+static void test_grapheme_boundaries() {
+    std::printf("[18] Unicode Grapheme Boundaries\n");
+    const std::string text = "e\xCC\x81" "👨‍👩‍👧‍👦" "🇨🇳";
+    const aino::detail::GraphemeMap map(text);
+    check(map.count() == 3, "combining mark, ZWJ family, and flag each form one editing unit");
+    check(map.byte_offset(1) == 3 && map.byte_offset(2) == 28 && map.byte_offset(3) == text.size(),
+          "grapheme boundaries map to UTF-8 byte offsets");
+    check(aino::utf8_previous_grapheme(text, aino::utf8_count(text)) == 9,
+          "previous boundary skips the entire regional-indicator pair");
+    check(aino::utf8_next_grapheme(text, 0) == 2,
+          "next boundary skips base letter and combining mark");
+}
+
 // ---------------------------------------------------------------- 1. Toggle
 static void test_toggle() {
     std::printf("[1] Toggle\n");
@@ -857,6 +870,7 @@ int main() {
     test_hover_card();
     test_no_overflow();
     test_keyboard_focus();
+    test_grapheme_boundaries();
     std::printf("=== 通过 %d 项，失败 %d 项 ===\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

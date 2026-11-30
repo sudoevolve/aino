@@ -133,7 +133,7 @@ int main() {
         check(terminal.line_text(0) == "e\xCC\x81" && terminal.selected_text().find("e\xCC\x81") == 0,
               "combining codepoint survives drawing data and clipboard extraction");
         for (int i = 0; i < 100; ++i) feed("\xCC\x81");
-        check(terminal.screen_row(0)[0].combining_count == 4, "combining storage is bounded per cell");
+        check(terminal.screen_row(0)[0].combining.size() == 100, "long combining sequences are preserved");
     }
     std::printf("\n%s (%d fails)\n", fails ? "FAILED" : "ALL PASS", fails);
     return fails ? 1 : 0;
