@@ -7,6 +7,10 @@
 - Enter and Space activate the focused control on key down. Text editors keep their editing keys; Tab moves focus, while Enter keeps its existing single-line or multiline meaning.
 - A pointer press gives the control keyboard focus. Focus indicators remain part of each control's existing rendering.
 - Popup contents participate after the popup's trigger and are isolated by the existing input gate. A closed popup contributes only its trigger.
+- Sidebar items show keyboard focus. Up/Down and Home/End select visible items in the same navigation column; the selection is delivered on the requested follow-up frame.
+- Keyboard activation is independent of pointer position and is consumed once per frame, so Enter opening a popup cannot also activate a child action.
+- Opening a popup moves focus into its content. Tab traversal filters targets against the current popup geometry after deferred content is submitted; closing the popup restores its previous focus.
+- Menu lists use Up/Down, Enter/Space, and Escape. Menubars also use Left/Right to change menus. Shift+F10 opens a context menu for the focused control inside its activation area.
 
 ## Optional semantic tree
 

@@ -1512,7 +1512,9 @@ void draw_nav(Ui &ui, App &a, const GalleryLayout &layout) {
                 a.query.clear();
                 a.pending_anchor = i;
                 a.page = i;
-                if (ui.width() <= 900)
+                if (ui.width() <= 900 && (ui.raw_input().released[0]
+                    || ui.raw_input().key_pressed[aino::KEY_ENTER]
+                    || ui.raw_input().key_pressed[aino::KEY_SPACE]))
                     a.nav_open = false;
                 ui.request_animation_frame();
             }
@@ -1718,7 +1720,7 @@ void build_ui(Ui &ui, App &a) {
     if (frame.narrow && a.nav_open) {
         aino::Ui::Impl::SeqFrameEnd layer(ui.impl);
         ui.impl->gate_claim({0, 0, ui.width(), ui.height()}, aino::Ui::Impl::Z_FRAME_END);
-        if (ui.button("", {kNavW, 0, ui.width() - kNavW, ui.height()}, Style().ghost()))
+        if (ui.input().pressed[0] && ui.input().mouse.x >= kNavW)
             a.nav_open = false;
         // 抽屉本帧已在最后绘制；闸门让背后控件在后续帧不再接收输入。
         draw_nav(ui, a, layout);

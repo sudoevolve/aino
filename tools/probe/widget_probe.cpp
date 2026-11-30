@@ -206,6 +206,111 @@ static void test_keyboard_focus() {
     check(ui.focused_id() == reinterpret_cast<void*>(uintptr_t(first_id)), "Shift+Tab 反向遍历");
 }
 
+static void test_sidebar_and_overlay_keyboard() {
+    std::printf("[19] Sidebar and Overlay Keyboard\n");
+    {
+        Surface s(360, 180);
+        Harness h(&s);
+        Driver d{h.ui, 360, 180};
+        bool activated = false;
+        const Rect nav(16.0f, 20.0f, 140.0f, 32.0f);
+        const Rect other(16.0f, 60.0f, 140.0f, 32.0f);
+        int page = 0;
+        const uint64_t nav_id = aino::detail::make_id("navitem", nav,
+            aino::detail::hash_string("Connections"));
+        auto draw = [&]() {
+            activated = h.ui.nav_item("Connections", page == 0, nav);
+            if (activated) page = 0;
+            if (h.ui.nav_item("Settings", page == 1, other)) page = 1;
+        };
+        d.idle(draw);
+        d.key(aino::KEY_TAB, draw);
+        check(h.ui.focused_id() == reinterpret_cast<void*>(uintptr_t(nav_id)), "Tab focuses sidebar navigation item");
+        d.key(aino::KEY_ENTER, draw);
+        check(activated, "Enter activates focused sidebar navigation item");
+        d.key(aino::KEY_DOWN, draw);
+        d.idle(draw);
+        check(page == 1, "Arrow Down focuses and selects the next sidebar page");
+        d.key(aino::KEY_HOME, draw);
+        d.idle(draw);
+        check(page == 0, "Home returns to the first sidebar page");
+    }
+    {
+        Surface s(400, 240);
+        Harness h(&s);
+        Driver d{h.ui, 400, 240};
+        int selected = -1;
+        const Rect trigger(20.0f, 20.0f, 160.0f, 32.0f);
+        const std::vector<std::string> items = {"First", "Second", "Third"};
+        auto draw = [&]() { h.ui.menu("Actions", items, &selected, trigger); };
+        d.idle(draw);
+        d.key(aino::KEY_TAB, draw);
+        d.key(aino::KEY_ENTER, draw);
+        check(selected == -1, "Opening Enter does not also activate the first menu action");
+        const float row_h = std::max(trigger.h, 24.0f);
+        const float list_w = std::max(trigger.w,
+            std::max(h.ui.text_width(items[0], h.ui.theme().font_size, 500),
+                     std::max(h.ui.text_width(items[1], h.ui.theme().font_size, 500),
+                              h.ui.text_width(items[2], h.ui.theme().font_size, 500))) + 34.0f);
+        const Rect second(trigger.x + 4.0f, trigger.bottom() + 8.0f + row_h, list_w - 8.0f, row_h);
+        const uint64_t second_id = aino::detail::make_id("menu_item", second,
+            aino::detail::make_id("menu", trigger) + 1u);
+        d.key(aino::KEY_DOWN, draw);
+        check(h.ui.focused_id() == reinterpret_cast<void*>(uintptr_t(second_id)),
+              "Arrow Down moves menu focus to the next item");
+        d.key(aino::KEY_ENTER, draw);
+        check(selected == 1, "Enter activates the focused overlay menu item", "selected=" + std::to_string(selected));
+    }
+    {
+        Surface s(420, 260);
+        Harness h(&s);
+        Driver d{h.ui, 420, 260};
+        bool open = true, activated = false;
+        const Rect panel(180.0f, 0.0f, 240.0f, 260.0f);
+        auto draw = [&]() {
+            h.ui.drawer("Details", &open, panel, [&](const Rect& content) {
+                activated = h.ui.button("Apply", Rect(content.x, content.y, 120.0f, 32.0f));
+            });
+        };
+        const Rect content(panel.x + 20.0f, 64.0f, 120.0f, 32.0f);
+        const uint64_t apply_id = aino::detail::make_id("button", content,
+            aino::detail::hash_string("Apply"));
+        d.idle(draw);
+        d.key(aino::KEY_TAB, draw);
+        check(h.ui.focused_id() == reinterpret_cast<void*>(uintptr_t(apply_id)),
+              "Tab reaches an action inside an open drawer");
+        d.key(aino::KEY_ENTER, draw);
+        check(activated, "Enter activates a drawer action");
+        d.key(aino::KEY_ESC, draw);
+        check(!open, "Escape closes the focused drawer overlay");
+    }
+    {
+        Surface s(500, 360);
+        Harness h(&s);
+        Driver d{h.ui, 500, 360};
+        bool open = false;
+        int actions = 0, background_actions = 0;
+        const Rect trigger(20, 20, 140, 32);
+        const auto trigger_id = aino::detail::make_id("popover", trigger);
+        auto draw = [&]() {
+            h.ui.popover("Details", &open, trigger, {180, 70}, [&](const Rect& content) {
+                if (h.ui.button("Apply", Rect(content.x, content.y, 100, 30))) ++actions;
+            });
+            if (h.ui.button("Background", {300, 260, 140, 32})) ++background_actions;
+        };
+        d.idle(draw);
+        d.key(aino::KEY_TAB, draw);
+        d.key(aino::KEY_ENTER, draw);
+        check(open && actions == 0, "Opening popover moves focus without activating its action");
+        d.key(aino::KEY_ENTER, draw);
+        check(actions == 1 && background_actions == 0,
+              "Popover action accepts Enter while pointer stays outside its panel");
+        d.key(aino::KEY_ESC, draw);
+        check(!open && h.ui.focused_id() == reinterpret_cast<void*>(uintptr_t(trigger_id)),
+              "Closing popover restores focus to its trigger");
+    }
+}
+
 static void test_grapheme_boundaries() {
     std::printf("[18] Unicode Grapheme Boundaries\n");
     const std::string text = "e\xCC\x81" "👨‍👩‍👧‍👦" "🇨🇳";
@@ -738,6 +843,15 @@ static void test_menubar() {
     d.idle(draw);
     check(open_of() == -1, "初始全关", "open=" + std::to_string(open_of()));
 
+    d.key(aino::KEY_TAB, draw);
+    d.key(aino::KEY_RIGHT, draw);
+    d.key(aino::KEY_ENTER, draw);
+    d.key(aino::KEY_DOWN, draw);
+    d.key(aino::KEY_ENTER, draw);
+    check(got.menu == 1 && got.item == 1, "菜单栏支持方向键导航并回车选择",
+          "menu=" + std::to_string(got.menu) + " item=" + std::to_string(got.item));
+    check(open_of() == -1, "键盘选择后菜单栏收起");
+
     d.click(tx[0] + 20.0f, bar.cy(), draw);
     check(open_of() == 0, "点「文件」→ 展开第 0 个", "open=" + std::to_string(open_of()));
 
@@ -870,6 +984,7 @@ int main() {
     test_hover_card();
     test_no_overflow();
     test_keyboard_focus();
+    test_sidebar_and_overlay_keyboard();
     test_grapheme_boundaries();
     std::printf("=== 通过 %d 项，失败 %d 项 ===\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
