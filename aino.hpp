@@ -17781,6 +17781,9 @@ struct AndroidState {
     // 竖向进滚动模式（撤销按压、合成滚轮），横向保持按压拖动（滑块/拖动条）。
     // 0 = 未定，1 = 竖向（滚动），2 = 横向（拖动）。
     int      gesture_axis = 0;
+    // 纵向手势：控件不再收到"按住"（避免滚动时误触），但 pressed 边沿**保留** ——
+    // 它是控件认领 active 的唯一依据，清掉会导致抬起时无人认领、点击丢失。
+    bool     touch_scroll = false;
     float    touch_start_x = 0.0f, touch_start_y = 0.0f, touch_last_y = 0.0f;
     uint64_t click_time_ms = 0;
     float    click_x = 0.0f, click_y = 0.0f;
@@ -18246,6 +18249,7 @@ inline void android_touch_begin(AndroidState* s, float px, float py) {
     s->click_x = px;
     s->click_y = py;
     s->gesture_axis = 0;
+    s->touch_scroll = false;
     s->touch_start_x = px;
     s->touch_start_y = py;
     s->touch_last_y = py;
@@ -18253,18 +18257,31 @@ inline void android_touch_begin(AndroidState* s, float px, float py) {
     s->btn_pressed[0] = true;
 }
 
+// 手势阈值（逻辑像素）。Android 的 touch slop 是 8dp，但竖持拇指按下按钮时
+// 的自然漂移常达 10~15px，阈值太小会把"想点击"误判成"想滚动"—— 表现是
+// 按下有反馈、抬手却不生效（多点几次才中，且状态直接跳变、跳过动画）。
+inline constexpr float kAinoTouchSlop = 24.0f;
+// 纵向位移超过它的两倍才算"真的在滚动"，否则仍按点击处理（滚动一格约 60px，
+// 滑不到半格不构成滚动意图）。
+inline constexpr float kAinoScrollCancel = 48.0f;
+
 inline void android_touch_move(AndroidState* s, float px, float py) {
     const float ds = s->owner->scale / s->render_scale;
     if (!s->btn_down[0] && s->gesture_axis != 1) { s->mx = px; s->my = py; return; }
     const float dx = px - s->touch_start_x, dy = py - s->touch_start_y;
     if (s->gesture_axis == 0) {
-        // 方向未定：任一轴超过 ~10 逻辑像素就按主导轴锁死，本次触摸不再改判。
-        const float threshold = 10.0f * ds;
-        if (std::fabs(dx) < threshold && std::fabs(dy) < threshold) return;
-        if (std::fabs(dy) >= std::fabs(dx)) {
-            s->gesture_axis = 1;   // 竖向 → 滚动。撤销按压：控件看不到"按住"，
-            s->btn_down[0] = false;   // 抬手也不会误触发点击。
-            s->btn_pressed[0] = false;
+        // 方向未定：超过阈值后按主导轴锁死，本次触摸不再改判。
+        // 纵向要"明显竖直"（|dy| ≥ 1.5|dx|）才算滚动意图 —— 斜着滑不算。
+        const float threshold = kAinoTouchSlop * ds;
+        if (std::fabs(dx) < threshold && std::fabs(dy) < threshold) {
+            s->mx = px;   // 阈值内也更新位置：滑块跟手需要
+            s->my = py;
+            return;
+        }
+        if (std::fabs(dy) >= std::fabs(dx) * 1.5f) {
+            s->gesture_axis = 1;   // 竖向 → 滚动：控件不再"按住"
+            s->touch_scroll = true;
+            s->btn_down[0] = false;   // 但保留 btn_pressed 边沿（见字段注释）
             s->mx = s->touch_start_x;
             s->my = s->touch_start_y;
         } else {
@@ -18281,13 +18298,21 @@ inline void android_touch_move(AndroidState* s, float px, float py) {
     }
 }
 
-inline void android_touch_end(AndroidState* s, bool cancel) {
-    if (s->btn_down[0] && s->gesture_axis != 1 && !cancel) {
-        s->btn_released[0] = true;
-        s->ime_tap_rearm = true;   // 一次点击完成：可能意图唤出键盘（由 ime_pos 决定）
+inline void android_touch_end(AndroidState* s, bool cancel, float py) {
+    if (!cancel) {
+        // 竖向滑动但幅度很小（不足一格滚动）→ 仍算点击：滚动模式只是为了
+        // 让控件别跟着手指走，抬手时按总位移把点击补回来。
+        const float ds = s->owner->scale / s->render_scale;
+        const bool scrolled_away = s->touch_scroll
+            && std::fabs(py - s->touch_start_y) > kAinoScrollCancel * ds;
+        if (!s->touch_scroll || !scrolled_away) {
+            s->btn_released[0] = true;
+            s->ime_tap_rearm = true;   // 一次点击完成：可能意图唤出键盘（由 ime_pos 决定）
+        }
     }
     s->btn_down[0] = false;
     s->gesture_axis = 0;
+    s->touch_scroll = false;
 }
 
 inline int32_t android_handle_input(AndroidApp* app, AInputEvent* e) {
@@ -18316,15 +18341,15 @@ inline int32_t android_handle_input(AndroidApp* app, AInputEvent* e) {
                 android_touch_move(s, px, py);
                 break;
             case AMOTION_EVENT_ACTION_UP:
-                android_touch_end(s, false);
+                android_touch_end(s, false, py);
                 break;
             case AMOTION_EVENT_ACTION_POINTER_UP: {
                 const uint32_t index = (uint32_t(AMotionEvent_getAction(e)) & AMOTION_EVENT_ACTION_POINTER_INDEX_MASK) >> 8;
-                if (index == 0) android_touch_end(s, false);
+                if (index == 0) android_touch_end(s, false, py);
                 break;
             }
             case AMOTION_EVENT_ACTION_CANCEL:
-                android_touch_end(s, true);
+                android_touch_end(s, true, py);
                 break;
             default: return 0;
         }
