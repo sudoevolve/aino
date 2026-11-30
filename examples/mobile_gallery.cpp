@@ -108,6 +108,15 @@ void draw_controls_page(aino::Ui& ui, MobileApp& a, const Rect& view, float offs
     const float x = view.x, w = view.w;
     float y = view.y - offset;
 
+    group_title(ui, "输入（点击唤出软键盘，支持中文）", {x, y, w, 24});
+    y += 28;
+    {
+        const Rect g = card(ui, {x, y, w, 128});
+        ui.input(&a.project, {g.x + 16, g.y + 16, g.w - 32, 36}, Style().font(14).hint("项目名称"));
+        ui.input(&a.email, {g.x + 16, g.y + 76, g.w - 32, 36}, Style().font(14).hint("name@company.com"));
+        y += g.h + 26;
+    }
+
     group_title(ui, "开关", {x, y, w, 24});
     y += 28;
     {
@@ -162,15 +171,6 @@ void draw_controls_page(aino::Ui& ui, MobileApp& a, const Rect& view, float offs
                      row(ui, seg_row, "外观", std::min(200.f, g.w * 0.52f)));
         separator(ui, g, seg_row);
         ui.checkbox(&a.remember, "记住这些设置", {g.x + 16, g.y + 78, g.w - 32, 30}, Style().font(14));
-        y += g.h + 26;
-    }
-
-    group_title(ui, "输入（点击唤出软键盘，支持中文）", {x, y, w, 24});
-    y += 28;
-    {
-        const Rect g = card(ui, {x, y, w, 128});
-        ui.input(&a.project, {g.x + 16, g.y + 16, g.w - 32, 36}, Style().font(14).hint("项目名称"));
-        ui.input(&a.email, {g.x + 16, g.y + 76, g.w - 32, 36}, Style().font(14).hint("name@company.com"));
         y += g.h + 26;
     }
 
@@ -433,6 +433,8 @@ static void android_gallery_body(struct aino::detail::AndroidApp* app) {
     cfg.native_surface = app->window;
     cfg.title = "aino gallery";
     cfg.render_scale = 0.0f;   // 跟满窗口物理分辨率（转屏/分屏自动重分配）
+    // 软键盘桥的 Java 类（本示例把它放在自己的包里；换应用时改成你的包名）
+    cfg.ime_java_class = "dev.aino.mobilegallery.AinoImeView";
     run_gallery(cfg);
 }
 AINO_ANDROID_MAIN(android_gallery_body)

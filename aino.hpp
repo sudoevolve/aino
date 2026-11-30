@@ -18322,11 +18322,6 @@ inline int32_t android_handle_input(AndroidApp* app, AInputEvent* e) {
     auto* s = static_cast<AndroidState*>(app->userData);
     if (!s || !s->owner) return 0;
     const int32_t type = AInputEvent_getType(e);
-    {   static int n = 0;
-        if (n++ < 40) android_diag("input action type=%d act=0x%x", type,
-                     type == AINPUT_EVENT_TYPE_MOTION
-                        ? int(AMotionEvent_getAction(e)) : int(AKeyEvent_getAction(e)));
-    }
     if (type == AINPUT_EVENT_TYPE_MOTION) {
         // v1 只跟第一根手指：POINTER_DOWN 视为转滚动，POINTER_UP 只在抬起的是
         // 指针 0 时才当作抬手（Android 移除指针后其余指针的下标会前移，不追）。
@@ -18560,7 +18555,6 @@ inline void android_create(Window* self, const WindowConfig& cfg) {
     // 软键盘桥（可选）：类名由应用指定，缺失时只是没有软键盘，应用照常运行
     android_ime_class_name() = cfg.ime_java_class;
     if (!android_ime_class_name().empty()) {
-        android_diag("ime: 绑定 Java 类 %s", android_ime_class_name().c_str());
         android_ime_call(app, "attach");
     }
 
