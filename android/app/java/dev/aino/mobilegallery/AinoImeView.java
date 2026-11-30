@@ -16,10 +16,17 @@ import android.view.inputmethod.InputMethodManager;
 import java.util.List;
 
 /**
- * aino 的软键盘桥。
+ * aino 的软键盘桥 —— **模板文件**。
  *
- * Android 11+ 只有"能提供 InputConnection 的 View"才允许弹软键盘——
- * NativeActivity 自带的 NativeContentView 没有实现，纯 C 调
+ * 用法：把本文件复制到你自己的包里（例如 com.example.myapp/AinoImeView.java），
+ * 改掉第一行的 package 声明，然后在 C++ 侧配置
+ * `cfg.ime_java_class = "com.example.myapp.AinoImeView"`。
+ * aino 通过 RegisterNatives 动态绑定下面三个 native 方法，因此**类名与包名
+ * 都不写死在库里**。不配置这个类时应用照常运行，只是没有软键盘
+ * （硬件键盘仍可打字）。
+ *
+ * 为什么需要它：Android 11+ 只有"能提供 InputConnection 的 View"才允许弹
+ * 软键盘 —— NativeActivity 自带的 NativeContentView 没有实现，纯 C 调
  * ANativeActivity_showSoftInput 会被 ImeTracker 在 PHASE_CLIENT_VIEW_SERVED
  * 拒绝。所以往 decor view 挂一个 1x1 的可聚焦 View，由它 serve
  * InputConnection，IME 的提交文字经 JNI 直接回传 C++（拼音组字提交的
@@ -30,9 +37,14 @@ public class AinoImeView extends View {
     private static volatile boolean imeAnimating;   // 键盘动画进行中（主线程读写）
 
     static {
-        // libmain.so 已被 NativeActivity 加载过，这里只是把它注册进
-        // 本类的类加载器，静态 native 方法才能绑定到 JNI 实现。
-        System.loadLibrary("main");
+        // NativeActivity 已经加载过应用自己的 .so（manifest 的
+        // android.app.lib_name 指定），这里再 loadLibrary 一次只为确保
+        // 本类的类加载器能找到它 —— 动态注册由 aino 在 attach 时完成。
+        try {
+            System.loadLibrary("main");
+        } catch (UnsatisfiedLinkError ignored) {
+            // 已加载过：忽略
+        }
     }
 
     public AinoImeView(Activity activity) {

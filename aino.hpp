@@ -1208,6 +1208,14 @@ struct WindowConfig {
     // 其它平台留空 = 自建窗口，行为与现在完全一致。
     void* native_surface = nullptr;
 
+    // Android 软键盘桥的 Java 类全名（例："com.example.myapp.AinoImeView"）。
+    // 留空 = 不启用软键盘：应用照常运行（硬件键盘仍可打字）。
+    // 该类需提供三个 native 方法（imeCommitText/imeKey/imeInsets）与三个静态
+    // 方法（attach/showIme/hideIme）；本仓库 android/app/java 下有一份模板，
+    // 复制进你自己的包、改包名即可 —— aino 通过 RegisterNatives 动态绑定，
+    // 不依赖 JNI 的包名符号约定。
+    std::string ime_java_class;
+
     // 渲染密度上限（0 = 跟满窗口物理分辨率，默认）。Android 的缓冲按
     // window*render_scale 设置并由 SurfaceFlinger 放大，窗口尺寸变化时按新
     // 尺寸重分配 —— 转屏/分屏自动跟随。小于 1 可用像素数换帧预算（省电），
@@ -17624,6 +17632,11 @@ inline WakeSignal& android_ime_wake_signal() {
     static WakeSignal signal;
     return signal;
 }
+// 软键盘桥的 Java 类名（由 WindowConfig::ime_java_class 填入）
+inline std::string& android_ime_class_name() {
+    static std::string name;
+    return name;
+}
 // IME 回调所属的 Window::Impl（android_create 挂上，android_destroy 摘掉）
 inline Window::Impl*& android_ime_owner() {
     static Window::Impl* owner = nullptr;
@@ -17640,52 +17653,7 @@ inline JNIEnv* android_jni_env(AndroidApp* app) {
     return nullptr;
 }
 
-// AinoImeView 的静态方法调用（attach / showIme / hideIme）。
-// 注意 FindClass 在 AttachCurrentThread 的原生线程上只查系统类加载器，
-// 找不到 APK 里的类 —— 必须经 Activity 的类加载器 loadClass。
-inline void android_ime_call(AndroidApp* app, const char* method) {
-    JNIEnv* env = android_jni_env(app);
-    if (!env) { android_diag("ime: no jni env"); return; }
-    jclass activity_cls = env->GetObjectClass(app->activity->clazz);
-    if (!activity_cls) { env->ExceptionClear(); return; }
-    jmethodID get_loader = env->GetMethodID(activity_cls, "getClassLoader",
-                                            "()Ljava/lang/ClassLoader;");
-    env->DeleteLocalRef(activity_cls);
-    if (!get_loader) { env->ExceptionClear(); return; }
-    auto* loader = env->CallObjectMethod(app->activity->clazz, get_loader);
-    if (!loader) { env->ExceptionClear(); return; }
-    jclass loader_cls = env->GetObjectClass(loader);
-    jmethodID load_class = env->GetMethodID(loader_cls, "loadClass",
-                                            "(Ljava/lang/String;)Ljava/lang/Class;");
-    env->DeleteLocalRef(loader_cls);
-    if (!load_class) { env->ExceptionClear(); env->DeleteLocalRef(loader); return; }
-    jclass cls = static_cast<jclass>(env->CallObjectMethod(loader, load_class,
-        env->NewStringUTF("dev.aino.mobilegallery.AinoImeView")));
-    env->DeleteLocalRef(loader);
-    if (!cls) {
-        env->ExceptionClear();
-        android_diag("ime: AinoImeView loadClass failed");
-        return;
-    }
-    if (jmethodID mid = env->GetStaticMethodID(cls, method, "(Landroid/app/Activity;)V")) {
-        env->CallStaticVoidMethod(cls, mid, app->activity->clazz);
-    } else {
-        android_diag("ime: method %s not found", method);
-    }
-    if (env->ExceptionCheck()) {
-        env->ExceptionClear();
-        android_diag("ime: %s threw", method);
-    }
-    env->DeleteLocalRef(cls);
-}
-
-} // namespace detail
-
-namespace detail { struct AndroidState; }   // 定义于下方 §8.22 内
-// JNI 入口：Java 侧 AinoImeView.imeCommitText / imeKey 回传。
-// 这些调用来自 IME 的 UI/binder 线程，只入队 + 唤醒，文本在 poll() 里并帧。
-extern "C" JNIEXPORT void JNICALL
-Java_dev_aino_mobilegallery_AinoImeView_imeCommitText(JNIEnv* env, jclass, jstring text) {
+inline void android_ime_commit_text(JNIEnv* env, jclass, jstring text) {
     // 只入队 + 唤醒：不碰任何窗口状态（need_frame/owner 由 UI 线程在
     // poll/render 里更新），销毁窗口与这里无数据竞争。
     const char* utf8 = env->GetStringUTFChars(text, nullptr);
@@ -17697,14 +17665,91 @@ Java_dev_aino_mobilegallery_AinoImeView_imeCommitText(JNIEnv* env, jclass, jstri
     }
     detail::android_ime_wake_signal().notify();
 }
-
-extern "C" JNIEXPORT void JNICALL
-Java_dev_aino_mobilegallery_AinoImeView_imeKey(JNIEnv*, jclass, jint keycode) {
+inline void android_ime_key(JNIEnv*, jclass, jint keycode) {
     {   std::lock_guard<std::mutex> lock(detail::android_ime_mutex());
         detail::android_ime_keys().push_back(keycode);
     }
     detail::android_ime_wake_signal().notify();
 }
+inline void android_ime_insets(JNIEnv*, jclass, jint bottom) {
+    // 只写互斥保护的目标值；唤醒走专用管道（looper 上注册的回调消费），
+    // 不碰任何窗口状态，与窗口销毁无数据竞争。
+    {   std::lock_guard<std::mutex> lock(detail::android_ime_mutex());
+        detail::android_ime_inset() = bottom;
+    }
+    detail::android_ime_wake_signal().notify();
+}
+
+// 软键盘桥的 Java 类（由 WindowConfig::ime_java_class 指定）。
+// 通过 RegisterNatives 动态绑定三个 native 方法 —— 不依赖 JNI 的
+// "Java_<包名>_<类名>_<方法>" 符号约定，因此应用可以把这份 Java 放进
+// 自己的任意包名。
+inline jclass android_ime_class(AndroidApp* app) {
+    JNIEnv* env = android_jni_env(app);
+    if (!env) return nullptr;
+    jclass activity_cls = env->GetObjectClass(app->activity->clazz);
+    if (!activity_cls) { env->ExceptionClear(); return nullptr; }
+    jmethodID get_loader = env->GetMethodID(activity_cls, "getClassLoader",
+                                            "()Ljava/lang/ClassLoader;");
+    env->DeleteLocalRef(activity_cls);
+    if (!get_loader) { env->ExceptionClear(); return nullptr; }
+    auto* loader = env->CallObjectMethod(app->activity->clazz, get_loader);
+    if (!loader) { env->ExceptionClear(); return nullptr; }
+    jclass loader_cls = env->GetObjectClass(loader);
+    jmethodID load_class = env->GetMethodID(loader_cls, "loadClass",
+                                            "(Ljava/lang/String;)Ljava/lang/Class;");
+    env->DeleteLocalRef(loader_cls);
+    if (!load_class) { env->ExceptionClear(); env->DeleteLocalRef(loader); return nullptr; }
+    jclass cls = static_cast<jclass>(env->CallObjectMethod(loader, load_class,
+        env->NewStringUTF(android_ime_class_name().c_str())));
+    env->DeleteLocalRef(loader);
+    if (!cls) {
+        env->ExceptionClear();
+        android_diag("ime: 类 %s 不存在 —— 软键盘不可用（硬件键盘仍可打字）",
+                     android_ime_class_name().c_str());
+        return nullptr;
+    }
+    // 动态绑定三个 native 回调（类在任意包名下都能工作）
+    static const JNINativeMethod methods[] = {
+        { const_cast<char*>("imeCommitText"), const_cast<char*>("(Ljava/lang/String;)V"),
+          reinterpret_cast<void*>(&android_ime_commit_text) },
+        { const_cast<char*>("imeKey"), const_cast<char*>("(I)V"),
+          reinterpret_cast<void*>(&android_ime_key) },
+        { const_cast<char*>("imeInsets"), const_cast<char*>("(I)V"),
+          reinterpret_cast<void*>(&android_ime_insets) },
+    };
+    if (env->RegisterNatives(cls, methods, 3) != JNI_OK) {
+        env->ExceptionClear();
+        android_diag("ime: RegisterNatives 失败");
+    }
+    return cls;
+}
+
+// 静态方法调用（attach / showIme / hideIme）
+inline void android_ime_call(AndroidApp* app, const char* method) {
+    if (!app || android_ime_class_name().empty()) return;
+    JNIEnv* env = android_jni_env(app);
+    if (!env) { android_diag("ime: no jni env"); return; }
+    jclass cls = android_ime_class(app);
+    if (!cls) return;
+    if (jmethodID mid = env->GetStaticMethodID(cls, method, "(Landroid/app/Activity;)V")) {
+        env->CallStaticVoidMethod(cls, mid, app->activity->clazz);
+    } else {
+        android_diag("ime: 方法 %s 不存在", method);
+    }
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        android_diag("ime: %s 抛出异常", method);
+    }
+    env->DeleteLocalRef(cls);
+}
+
+} // namespace detail
+
+namespace detail { struct AndroidState; }   // 定义于下方 §8.22 内
+// JNI 入口：Java 侧 AinoImeView.imeCommitText / imeKey 回传。
+// 这些调用来自 IME 的 UI/binder 线程，只入队 + 唤醒，文本在 poll() 里并帧。
+
 
 namespace detail {
 
@@ -18058,15 +18103,6 @@ inline int android_ime_wake_cb(int fd, int events, void* data) {
     return 1;   // 继续接收
 }
 
-extern "C" JNIEXPORT void JNICALL
-Java_dev_aino_mobilegallery_AinoImeView_imeInsets(JNIEnv*, jclass, jint bottom) {
-    // 只写互斥保护的目标值；唤醒走专用管道（looper 上注册的回调消费），
-    // 不碰任何窗口状态，与窗口销毁无数据竞争。
-    {   std::lock_guard<std::mutex> lock(detail::android_ime_mutex());
-        detail::android_ime_inset() = bottom;
-    }
-    detail::android_ime_wake_signal().notify();
-}
 
 // (re)绑定 surface：算密度与 render_scale，设置缓冲几何，刷新逻辑尺寸。
 // 转屏 / 分屏都会走这里；Ui 对象不动，输入框内容和滚动位置得以保留。
@@ -18477,8 +18513,12 @@ inline void android_create(Window* self, const WindowConfig& cfg) {
         }
     }
 
-    // 挂软键盘桥的 View（1x1，serve InputConnection），见 AinoImeView.java
-    android_ime_call(app, "attach");
+    // 软键盘桥（可选）：类名由应用指定，缺失时只是没有软键盘，应用照常运行
+    android_ime_class_name() = cfg.ime_java_class;
+    if (!android_ime_class_name().empty()) {
+        android_diag("ime: 绑定 Java 类 %s", android_ime_class_name().c_str());
+        android_ime_call(app, "attach");
+    }
 
     AndroidTextRenderer* tr = new AndroidTextRenderer();
     tr->init(o->scale, o->theme.font_family, o->theme.font_family_mono);
@@ -18911,7 +18951,11 @@ inline void android_dispatch_pending(AndroidApp* app) {
         app->contentRect = rect;
         if (app->onAppCmd) app->onAppCmd(app, AINO_APP_CMD_CONTENT_RECT_CHANGED);
     }
-    if (config_changed && app->onAppCmd) app->onAppCmd(app, AINO_APP_CMD_CONFIG_CHANGED);
+    if (config_changed) {
+        if (app->config && app->activity && app->activity->assetManager)
+            AConfiguration_fromAssetManager(app->config, app->activity->assetManager);
+        if (app->onAppCmd) app->onAppCmd(app, AINO_APP_CMD_CONFIG_CHANGED);
+    }
     if (low_memory && app->onAppCmd) app->onAppCmd(app, AINO_APP_CMD_LOW_MEMORY);
     if (paused != app->activity_paused && app->onAppCmd)
         app->onAppCmd(app, paused ? AINO_APP_CMD_PAUSE : AINO_APP_CMD_RESUME);
@@ -18971,6 +19015,10 @@ ANativeActivity_onCreate(ANativeActivity* activity, void* savedState, size_t sav
     static AndroidApp app;          // NativeActivity 只有一窗一线程
     app.activity = activity;
     app.config = AConfiguration_new();
+    // 配置必须从 AssetManager 取：AConfiguration_new() 是**空**配置，density
+    // 为 0 → 缩放退回 1.0（UI 变得很小）。NDK glue 也是这么填的。
+    if (activity->assetManager)
+        AConfiguration_fromAssetManager(app.config, activity->assetManager);
     android_app_ref() = &app;
 
     activity->callbacks->onStart = android_glue_start;
