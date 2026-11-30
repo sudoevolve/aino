@@ -10489,6 +10489,7 @@ bool Ui::combobox(const std::vector<std::string>& items, int* index,
     if (!index || items.empty() || box.w <= 0.0f) return false;
     const Theme& th = impl->theme;
     const uint64_t id = impl->widget_id("combobox", box, 0, st.identity);
+    const uint64_t search_id = impl->widget_id("combobox_search", box, id, st.identity);
     const uint64_t z_first = impl->seq + 1;
     const float rad = st.radius >= 0.0f ? st.radius : th.radius;
     const float fs  = st.font_size > 0.0f ? st.font_size : th.font_size;
@@ -10502,7 +10503,7 @@ bool Ui::combobox(const std::vector<std::string>& items, int* index,
     detail::Interact in = detail::interact(impl, id, box, !st.disabled);
     if (in.hovered) set_cursor(Cursor::Arrow);
     if (in.pressed) detail::grab_focus(impl, id);
-    bool focused = detail::is_focused(impl, id);
+    bool focused = detail::is_focused(impl, id) || detail::is_focused(impl, search_id);
     if (focused && impl->gate_blocked_here(box)) { detail::drop_focus(impl); focused = false; }
 
     if (in.clicked) {
@@ -10511,6 +10512,8 @@ bool Ui::combobox(const std::vector<std::string>& items, int* index,
         if (open) {
             query.clear();
             impl->flags[id * 131u + 1u] = float(std::max(*index, 0));
+            detail::grab_focus(impl, search_id);
+            impl->caret = 0;
         }
         repaint();
     }
@@ -10539,22 +10542,39 @@ bool Ui::combobox(const std::vector<std::string>& items, int* index,
               Rect(box.x + pad, box.y, std::max(box.w - pad * 2.0f - 18.0f, 1.0f), box.h), fg, ts);
     detail::paint_popup_chevrons(*this, box, pad, th.label2);
     // 焦点走 3px 光环（同 input），不要"把边框染粗"—— 那是 Web 的 :focus 写法
-    if (focused) detail::paint_focus_ring(*this, box, rad, th.focus_ring, true);
+    if (detail::is_focused(impl, id)) detail::paint_focus_ring(*this, box, rad, th.focus_ring, true);
 
     if (!open) return false;
 
     // ---- 键盘：搜索词 / 上下移动 / 回车 / Esc ----
     if (focused) {
         const Input& kin = impl->input;
-        if (!kin.text_input.empty()) { query += kin.text_input; repaint(); }
-        if (kin.key_hit(KEY_BACKSPACE) && !query.empty()) {
-            // 删最后一个 UTF-8 码点（不能直接 pop_back：一个汉字三字节）
-            size_t n = query.size();
-            while (n > 0 && (uint8_t(query[n - 1]) & 0xC0) == 0x80) --n;
-            if (n > 0) --n;
-            query.erase(n);
+        impl->caret = detail::clampi(impl->caret, 0, utf8_count(query));
+        if (!kin.text_input.empty()) {
+            const size_t offset = utf8_byte_offset(query, impl->caret);
+            query.insert(offset, kin.text_input);
+            impl->caret += utf8_count(kin.text_input);
+            impl->caret_blink = 0;
             repaint();
         }
+        if (kin.key_hit(KEY_BACKSPACE) && impl->caret > 0) {
+            const size_t first = utf8_byte_offset(query, impl->caret - 1);
+            const size_t last = utf8_byte_offset(query, impl->caret);
+            query.erase(first, last - first);
+            --impl->caret;
+            impl->caret_blink = 0;
+            repaint();
+        } else if (kin.key_hit(KEY_DELETE) && impl->caret < utf8_count(query)) {
+            const size_t first = utf8_byte_offset(query, impl->caret);
+            const size_t last = utf8_byte_offset(query, impl->caret + 1);
+            query.erase(first, last - first);
+            impl->caret_blink = 0;
+            repaint();
+        }
+        if (kin.key_hit(KEY_LEFT)) impl->caret = std::max(0, impl->caret - 1);
+        if (kin.key_hit(KEY_RIGHT)) impl->caret = std::min(utf8_count(query), impl->caret + 1);
+        if (kin.key_hit(KEY_HOME)) impl->caret = 0;
+        if (kin.key_hit(KEY_END)) impl->caret = utf8_count(query);
     }
 
     // ---- 过滤 ----
@@ -10599,6 +10619,13 @@ bool Ui::combobox(const std::vector<std::string>& items, int* index,
     int chosen_now = -1;
     {
     Impl::SeqFrameEnd guard(impl);
+    const detail::Interact search_hit = detail::interact(impl, search_id, sr, true);
+    if (search_hit.pressed) {
+        detail::grab_focus(impl, search_id);
+        impl->caret = detail::caret_from_x(*this, query,
+            impl->input.mouse.x - (sr.x + 20.0f), fs, 400);
+        impl->caret_blink = 0;
+    }
     for (int r = 0; r < rows; ++r) {
         const Rect rr(list.x + 4.0f, sr.bottom() + 4.0f + item_h * float(r), list.w - 8.0f, item_h);
         const uint64_t iid = impl->widget_id("cb_item", rr, id + uint64_t(vis[size_t(r)]), st.identity ? id + uint64_t(vis[size_t(r)]) : 0);
@@ -10617,7 +10644,8 @@ bool Ui::combobox(const std::vector<std::string>& items, int* index,
 
     // 帧末回调按值持有快照，调用方和控件状态可在返回后继续变化。
     deferred([this, list, sr, rad, item_h, fs, th_c = th, items_c = items, vis_c = vis,
-              query_c = query, hi_c = hi, sel_c = *index, rows]() {
+              query_c = query, hi_c = hi, sel_c = *index, rows, search_focused = detail::is_focused(impl, search_id),
+              caret = impl->caret, caret_visible = std::fmod(impl->caret_blink, 1.06f) < 0.62f]() {
         // 容器和 menu 是同一套：r10、Quaternary 投影、1px 分隔线
         const float lrad = 10.0f;
         detail::pop_shadow(*this, list, lrad, th_c, 0);
@@ -10638,6 +10666,15 @@ bool Ui::combobox(const std::vector<std::string>& items, int* index,
         ss.valign = VAlign::Middle;
         draw_text(query_c.empty() ? std::string("搜索") : query_c, sr.inset(20.0f, 0.0f),
                   query_c.empty() ? th_c.label3 : th_c.label, ss);
+        if (search_focused) {
+            stroke_rect(sr, th_c.focus_ring, search_r, 1.0f);
+            if (caret_visible) {
+                const std::string prefix = utf8_from_codepoints(utf8_codepoints(query_c), 0, size_t(caret));
+                const float caret_x = sr.x + 20.0f + text_width(prefix, fs, 400);
+                const float caret_h = std::max(line_height(fs), fs * 1.2f);
+                fill_rect({caret_x, sr.cy() - caret_h * .5f, 1.0f, caret_h}, th_c.tint, 0.0f);
+            }
+        }
 
         for (int r = 0; r < rows; ++r) {
             const int ii = vis_c[size_t(r)];
@@ -10673,6 +10710,7 @@ bool Ui::combobox(const std::vector<std::string>& items, int* index,
 
     if (chosen_now >= 0) { *index = chosen_now; picked = true; close = true; }
     if (close) {
+        if (detail::is_focused(impl, search_id)) detail::drop_focus(impl);
         impl->flags[id] = 0.0f;
         query.clear();
         repaint();

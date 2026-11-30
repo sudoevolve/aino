@@ -612,6 +612,12 @@ static void test_combobox() {
     const int opened = int(ui.impl->flags[aino::detail::make_id("combobox", box)] + 0.5f);
     check(opened == 1, "点触发器 → 展开");
 
+    const uint64_t search_id = ui.impl->widget_id("combobox_search", box,
+        aino::detail::make_id("combobox", box));
+    d.click(70.0f, 75.0f, draw);
+    check(ui.focused_id() == reinterpret_cast<void*>(uintptr_t(search_id)),
+          "点击搜索框 → 搜索框获得独立焦点");
+
     // 打字过滤到只剩 Rust / (Go 含 'u'? 不) —— "Ru" 只匹配 Rust
     d.type("Ru", draw);
     const std::string q = ui.impl->strings[aino::detail::make_id("combobox", box)];
