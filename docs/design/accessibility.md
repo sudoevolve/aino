@@ -1,0 +1,19 @@
+# Keyboard and accessibility foundation
+
+## Keyboard behavior
+
+- Focus order follows the order in which enabled, visible interactive controls are submitted during a frame. Stable widget IDs preserve focus across frames; controls hidden by clipping or a popup input gate are excluded.
+- Tab moves forward and Shift+Tab moves backward, wrapping at either end. Disabled controls are skipped.
+- Enter and Space activate the focused control on key down. Text editors keep their editing keys; Tab moves focus, while Enter keeps its existing single-line or multiline meaning.
+- A pointer press gives the control keyboard focus. Focus indicators remain part of each control's existing rendering.
+- Popup contents participate after the popup's trigger and are isolated by the existing input gate. A closed popup contributes only its trigger.
+
+## Optional semantic tree
+
+The keyboard focus list is not an accessibility tree and does not provide screen-reader support. A future semantic API should expose a read-only per-frame snapshot with stable widget IDs, explicit roles, accessible names, state, bounds, and parent-child relationships. Applications should be able to omit the snapshot when they do not need assistive technology.
+
+Core widget semantics should remain platform-neutral and dependency-free. Windows UI Automation, macOS Accessibility, and Linux AT-SPI adapters belong in optional platform backends; they should consume the same semantic snapshot and dispatch actions back through stable widget IDs. Names must be supplied by control semantics or an explicit accessibility label, rather than guessed from rendered pixels. Native bridge support should be added only after the semantic snapshot contract is established.
+
+## Text editing units
+
+Editable text uses extended grapheme clusters as the unit for caret movement, selection, deletion, and clipboard slicing. UTF-8 byte offsets and Unicode scalar values remain implementation details. Terminal cells retain terminal column width rules, while each cell preserves its full combining sequence. Text shaping, bidirectional visual navigation, and exact platform hit testing remain backend responsibilities and can be refined independently of the logical editing unit.

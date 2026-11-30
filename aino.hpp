@@ -47,6 +47,7 @@
 #include <vector>
 #include <map>
 #include <functional>
+#include <unordered_set>
 
 // -----------------------------------------------------------------------------
 //  平台探测
@@ -4117,6 +4118,9 @@ struct Ui::Impl {
     void* focus = nullptr;        // 当前获得键盘焦点的控件
     uint64_t focus_id = 0;
     uint64_t focus_scope_id = 0;
+    struct FocusTarget { uint64_t id = 0, scope = 0; };
+    std::vector<FocusTarget> focus_targets;
+    std::unordered_set<uint64_t> focus_target_ids;
     // 普通控件仅为键盘焦点绘制焦点环；文本编辑控件单独处理焦点外观。
     bool focus_by_mouse = false;
 
@@ -4580,6 +4584,8 @@ void Ui::begin_frame(float w, float h, float dt, float dpi) {
     impl->gate_next = false;
     impl->gate_next_allow_n = 0;
     impl->seq = 0;          // 本帧的 z 序从头数
+    impl->focus_targets.clear();
+    impl->focus_target_ids.clear();
     impl->defer.clear();
     impl->hot = impl->next_hot;
     impl->hot_scope_id = impl->next_hot_scope_id;
@@ -4618,6 +4624,38 @@ void Ui::end_frame() {
         if (call.fn) call.fn();
     }
     impl->defer.clear();
+
+    if (impl->input.key_pressed[KEY_TAB] && !impl->input.ctrl() && !impl->input.alt() && !impl->input.super()) {
+        const bool reverse = impl->input.shift_of(KEY_TAB);
+        const auto& targets = impl->focus_targets;
+        if (targets.empty()) {
+            impl->focus = nullptr;
+            impl->focus_id = 0;
+            impl->focus_scope_id = 0;
+            impl->paste.reset();
+        } else {
+            int current = -1;
+            for (int i = 0; i < int(targets.size()); ++i) {
+                if (targets[size_t(i)].id == impl->focus_id && targets[size_t(i)].scope == impl->focus_scope_id) {
+                    current = i;
+                    break;
+                }
+            }
+            const int next = current < 0 ? (reverse ? int(targets.size()) - 1 : 0)
+                : (current + (reverse ? int(targets.size()) - 1 : 1)) % int(targets.size());
+            const auto target = targets[size_t(next)];
+            if (impl->focus_id != target.id || impl->focus_scope_id != target.scope) {
+                impl->paste.reset();
+                impl->focus = reinterpret_cast<void*>(static_cast<uintptr_t>(target.id));
+                impl->focus_id = target.id;
+                impl->focus_scope_id = target.scope;
+                impl->focus_by_mouse = false;
+                impl->caret_blink = 0.0f;
+                impl->ime_comp.clear();
+                if (impl->request_repaint) impl->request_repaint();
+            }
+        }
+    }
 
     // 只处理显式销毁请求，且等延迟回调及其捕获引用全部结束后再删除节点。
     for (uint64_t id : impl->released_state_scopes) impl->release_widget_state(id);
@@ -4788,6 +4826,8 @@ struct Interact {
     bool clicked = false;    // 本帧完成一次点击
 };
 
+inline void grab_focus(Ui::Impl* im, uint64_t id);
+
 inline Interact interact(Ui::Impl* im, uint64_t id, const Rect& r, bool enabled) {
     Interact res;
     // 测量模式只记账：不碰 hot/active/gate，也不产生 hover/click。
@@ -4795,6 +4835,12 @@ inline Interact interact(Ui::Impl* im, uint64_t id, const Rect& r, bool enabled)
     if (im->measure_on) { im->measure_add(r); return res; }
     const Input& in = im->input;
     const uint64_t z = ++im->seq;      // 先取序号：它同时是"我在第几层"
+    const Rect focus_box = im->clip_logic_on ? r.intersect(im->clip_logic_cur) : r;
+    if (enabled && !focus_box.empty() && !im->clip_excludes(focus_box.cx(), focus_box.cy())
+        && !im->gate_blocked(z, focus_box.cx(), focus_box.cy())
+        && im->focus_target_ids.insert(id).second) {
+        im->focus_targets.push_back({id, im->state_scope_id});
+    }
     // 浮层打开时，遮罩上的鼠标不属于任何下层控件；被浮层盖住的控件同样不算。
     // 少了这一句，点遮罩 / 点面板都会同时点到它下面的按钮 —— 最典型的穿透。
     if (im->gate_blocked(z, in.mouse.x, in.mouse.y)) {
@@ -4832,6 +4878,11 @@ inline Interact interact(Ui::Impl* im, uint64_t id, const Rect& r, bool enabled)
             im->active = 0;
         }
     }
+    if (enabled && im->focus_id == id && im->focus_scope_id == im->state_scope_id
+        && !in.ctrl() && !in.alt() && !in.super()
+        && (in.key_pressed[KEY_ENTER] || in.key_pressed[KEY_SPACE]))
+        res.clicked = true;
+    if (res.pressed && enabled) grab_focus(im, id);
     // 按下 / 点击都会改应用状态，而改出来的状态可能影响**这一帧早就画完**的控件：
     // gallery 就是这样 —— 导航行画在前面，点它时把页面切了，于是这一帧是"旧高亮 +
     // 新内容"的拼接。不补排一帧，用户得等下一次鼠标移动才看见高亮跟上，看起来像

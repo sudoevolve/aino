@@ -132,9 +132,10 @@ struct Driver {
         ui.end_frame();
     }
 
-    void key(int k, const std::function<void()>& draw) {
+    void key(int k, const std::function<void()>& draw, bool shift = false) {
         ui.begin_frame(float(w), float(h), 1.0f / 60.0f, 1.0f);
         ui.impl->input.key_pressed[k] = true;
+        ui.impl->input.key_shift[k] = shift;
         draw();
         ui.end_frame();
     }
@@ -173,6 +174,37 @@ struct Driver {
 };
 
 using aino::Rect;
+
+// ---------------------------------------------------------------- Keyboard Focus
+static void test_keyboard_focus() {
+    std::printf("[17] Keyboard Focus\n");
+    Surface s(360, 180);
+    Harness h(&s);
+    Driver d{h.ui, 360, 180};
+    aino::Ui& ui = h.ui;
+
+    bool first_activated = false, second_activated = false;
+    const Rect first(20.0f, 20.0f, 120.0f, 32.0f);
+    const Rect second(20.0f, 64.0f, 120.0f, 32.0f);
+    auto draw = [&]() {
+        if (ui.button("First", first)) first_activated = true;
+        if (ui.button("Second", second)) second_activated = true;
+    };
+    const uint64_t first_id = aino::detail::make_id("button", first, aino::detail::hash_string("First"));
+    const uint64_t second_id = aino::detail::make_id("button", second, aino::detail::hash_string("Second"));
+
+    d.idle(draw);
+    d.key(aino::KEY_TAB, draw);
+    check(ui.focused_id() == reinterpret_cast<void*>(uintptr_t(first_id)), "Tab 聚焦第一个控件");
+    d.key(aino::KEY_ENTER, draw);
+    check(first_activated, "Enter 激活当前按钮");
+    d.key(aino::KEY_TAB, draw);
+    check(ui.focused_id() == reinterpret_cast<void*>(uintptr_t(second_id)), "Tab 按调用顺序前进");
+    d.key(aino::KEY_SPACE, draw);
+    check(second_activated, "Space 激活当前按钮");
+    d.key(aino::KEY_TAB, draw, true);
+    check(ui.focused_id() == reinterpret_cast<void*>(uintptr_t(first_id)), "Shift+Tab 反向遍历");
+}
 
 // ---------------------------------------------------------------- 1. Toggle
 static void test_toggle() {
@@ -824,6 +856,7 @@ int main() {
     test_aspect_rect();
     test_hover_card();
     test_no_overflow();
+    test_keyboard_focus();
     std::printf("=== 通过 %d 项，失败 %d 项 ===\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }
