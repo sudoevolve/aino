@@ -1,14 +1,6 @@
 ﻿// =============================================================================
-//  阴影 / 文本溢出的【无窗口数值探针】
-//
-//  两个回归点：
-//    · 阴影：旧实现是"叠 N 层放大的圆角矩形"，blend 累积之后边缘的实际 alpha
-//      远高于调用方传进来的值（传 46 渲出 ~148）—— 这就是"阴影太严重"的根因。
-//      现在的实现是距离场衰减，必须保证 peak <= 传入的 alpha。
-//    · 文本：draw_text 只画一行且不裁剪，对话框正文一长就横着爬出面板。
-//      现在换行 + 裁到 box，必须保证文字墨迹不越过内边距。
-//
-//  编译：cl /std:c++17 /EHsc /O2 /utf-8 shadow_text_probe.cpp user32.lib gdi32.lib
+//  阴影与文字像素回归：阴影峰值和衰减、换行、墨迹边界、DirectWrite 合成。
+//  构建：python tools/cl_one.py tools/probe/shadow_text_probe.cpp build/shadow_text_probe.exe
 // =============================================================================
 #define AINO_IMPLEMENTATION
 #include "../../aino.hpp"
@@ -41,9 +33,7 @@ struct Harness {
     HBITMAP bmp = nullptr;
 
     explicit Harness(bool directwrite = false) {
-        // 文字是交给 GDI 画的，而 GDI 画进的是 DIB section —— 不是我们的内存缓冲。
-        // 所以无窗口探针也必须自己建一个 DIB + 内存 DC，否则 draw_text 会静默跳过
-        // （GdiTextRenderer::draw 开头就是 `if (!dc) return;`，什么都不报）。
+        // DIB 与 Canvas 共享像素内存，同时满足 GDI 的 DC 绘制和直接像素检查。
         BITMAPINFO bmi = {};
         bmi.bmiHeader.biSize        = sizeof(BITMAPINFOHEADER);
         bmi.bmiHeader.biWidth       = int(W);
@@ -64,11 +54,11 @@ struct Harness {
         cv.stride = int(W) * 4;
         cv.platform_dc = dc;
 
-        tr.init(1.0f, "", "");
-        if (directwrite) dw.init(1.0f, "", "");
+        aino::TextRenderer* renderer = directwrite ? static_cast<aino::TextRenderer*>(&dw) : &tr;
+        renderer->init(1.0f, "", "");
         ui.begin_frame(W, H, 1.0f / 60.0f, 1.0f);
         ui.impl->canvas = &cv;
-        ui.impl->text = directwrite ? static_cast<aino::TextRenderer*>(&dw) : &tr;
+        ui.impl->text = renderer;
     }
     ~Harness() {
         dw.release(); tr.release();
@@ -97,21 +87,19 @@ static void test_shadow() {
     const int nominal = 46;                       // 和 dialog 的实际参数一致
     h.ui.drop_shadow(box, 8.0f, blur, Color(0, 0, 0, nominal), dy);
 
-    // 沿盒子中线向左采样，看离边缘 1..blur+4 像素的 alpha 剖面
+    // 沿盒子中线向外采样 alpha 剖面。
     const int y = int(box.cy() + dy);
     int peak = 0;
     int prev = 1 << 20;
     bool mono = true;
     std::printf("  离边缘像素: alpha 剖面  ");
-    for (int d = 0; d <= int(blur) + 6; ++d) {
+    for (int d = 0; d <= int(blur); ++d) {
         const int x = int(box.x) - 1 - d;
         const int a = h.alpha_at(x, y);
-        if (d <= int(blur)) {
-            std::printf("%d:%d ", d, a);
-            if (a > peak) peak = a;
-            if (a > prev + 1) mono = false;
-            prev = a;
-        }
+        std::printf("%d:%d ", d, a);
+        if (a > peak) peak = a;
+        if (a > prev + 1) mono = false;
+        prev = a;
     }
     std::printf("\n");
     std::printf("  峰值 alpha = %d（传入 %d）\n", peak, nominal);
@@ -123,8 +111,6 @@ static void test_shadow() {
     check(h.alpha_at(int(box.x) - 1 - int(blur * 1.4f) - 2, y) == 0,
           "1.4×blur 之外必须完全透明（高斯拖尾）");
     check(peak >= 12, "阴影又不能太弱到看不见");
-    // 旧实现在同样参数下是这个量级 —— 留一条明确的"别退回去"的线
-    check(peak < 80, "峰值必须远低于旧实现的 ~148");
 }
 
 // -----------------------------------------------------------------------------
@@ -152,7 +138,7 @@ static void test_text_wrap() {
     // --- 2b. dialog 正文：长文必须换行，且不许爬出内边距 ---
     {
         Harness h;
-        h.ui.fill_rect(Rect(0, 0, W, H), Color(255, 255, 255), 0.0f);   // 先铺白底
+        h.ui.fill_rect(Rect(0, 0, W, H), Color(255, 255, 255), 0.0f);
         bool open = true;
         const Rect box(40.0f, 40.0f, 420.0f, 240.0f);
         const float pad = 24.0f;
@@ -180,24 +166,17 @@ static void test_text_wrap() {
         check(max_ink_x <= limit, "正文墨迹不得越过内边距右界（横向溢出的根因）");
         check(max_ink_x >= 0, "正文确实画出来了");
 
-        // 阴影侧写：白底 + 遮罩之上，面板外一圈只该有"很浅"的影子。
-        // alpha_at 是"相对纯白的变暗量"；遮罩的贡献**按 token 算**，不能写死 ——
-        // 之前写 110，后来 overlay 换成 rgba(171,171,171,153)（白底只压暗 50），
-        // 这条就假红了。
-        // 对话框不再铺整屏遮罩（macOS 不压暗窗口），基线就是纯白：panel 外面
-        // 的变暗量全部来自投影本身。
-        const int base = 0;
+        // 对话框不铺整屏遮罩，面板外相对白底的变暗量仅来自投影。
         const int a_just = h.alpha_at(int(box.right()) + 3, int(box.cy()));
         const int a_far  = h.alpha_at(int(box.right()) + 34, int(box.cy()));
-        std::printf("  面板右侧变暗量：+3px=%d，+34px=%d（遮罩基线 %d）\n", a_just, a_far, base);
-        // +34px 相对 90px 的模糊半径只有 0.4σ，影子还剩一点是**对的**
-        // （Primary 投影就是 "0 30 90"）。这里要的是"明显变淡"，不是"归零"。
+        std::printf("  面板右侧变暗量：+3px=%d，+34px=%d\n", a_just, a_far);
+        // +34px 仍在高斯投影拖尾内，仅要求明显变淡。
         check(a_far < a_just && a_far <= 40, "影子随距离变淡，34px 处已经很浅");
         check(a_just <= 120, "面板右侧不该叠出深色脏边（旧实现这里会接近 255）");
         check(a_just > 8, "面板右侧确实有影子（不能淡到没有）");
     }
 
-    // --- 2c. 单行仍然是单行（快路径没被改坏）---
+    // --- 2c. 单行文字 ---
     {
         Harness h;
         h.ui.fill_rect(Rect(0, 0, W, H), Color(255, 255, 255), 0.0f);
@@ -224,7 +203,7 @@ static void test_nav_item() {
     h.ui.impl->input.down[0] = true;
     h.ui.impl->input.pressed[0] = true;
     h.ui.nav_item("概览", true, item);
-    // interact() 的 clicked 是"在盒子里按下 + 抬起" —— 只按不抬永远不返回 true
+    // 点击在同一控件内按下并抬起后生效。
     h.ui.impl->input.down[0] = false;
     h.ui.impl->input.released[0] = true;
     const bool clicked = h.ui.nav_item("概览", true, item);
@@ -236,11 +215,7 @@ static void test_nav_item() {
 }
 
 // -----------------------------------------------------------------------------
-//  4. text_height / alert_height：量出来的高度必须真的够放下画出来的墨迹
-//
-//     "库不做高度自适应"是刻意的设计，但"高度不能量"是个假命题 —— 折行之后
-//     行数乘行高就是高度，而折行规则和执行绘制用的是同一段代码。这里就验证
-//     text_height 与实测墨迹高度一致，并验证 alert_height 给的高度刚好放得下。
+//  4. text_height / alert_height：验证测量高度足以容纳实际墨迹。
 // -----------------------------------------------------------------------------
 static void test_measured_height() {
     std::printf("== text_height / alert_height ==\n");
@@ -272,8 +247,7 @@ static void test_measured_height() {
                     th, lh, ink_h, th / lh);
         check(th > lh * 2.5f, "长文本必须量出多行高度");
         check(ink_h <= th + 2.0f, "墨迹高度不得超过 text_height（否则调用方留不够）");
-        // text_height 返回的是"行框"总高，而字形不会填满整个行框（行距是富余的），
-        // 所以墨迹必然比它矮一点 —— 但差距不该到一个行高以上。
+        // 字形不填满行盒，但总墨迹高度与测量高度的差距应小于一行。
         check(ink_h >= th - lh, "墨迹不该比 text_height 矮整整一行以上");
     }
 
@@ -329,7 +303,6 @@ static void test_measured_height() {
     }
 }
 
-// 发布时随现有 shadow_text 探针执行；日常只编译，不运行回归。
 static void test_directwrite() {
     Harness h(true);
     const std::string text = "Fgy 中文 Gallery 0123456789";

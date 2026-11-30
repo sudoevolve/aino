@@ -1536,14 +1536,9 @@ inline size_t utf8_byte_offset(const std::string& s, int idx) {
 // -----------------------------------------------------------------------------
 //  从字体文件里读家族名（sfnt 的 `name` 表）
 // -----------------------------------------------------------------------------
-// WindowConfig::font_path 只给了文件路径，可 GDI / CoreText 都要**家族名**
-// 才能选字体。三个平台各查一遍太脏，而且 Windows 的 GetFontResourceInfoW
-// 只有 MSVC 的头文件里有声明，mingw 直接编不过。
-//
-// `name` 表是 TrueType / OpenType 的公共部分（.ttf 和 .otf 结构一致），
-// 自己解三十行就够，还跨平台。要的是 nameID=1（家族名），退而求其次 4
-// （全名）；字符串优先取 platformID=3（Windows / UTF-16BE），没有再取
-// platformID=1（Mac Roman，当 Latin-1 处理）。
+// 共用 sfnt 解析，避免依赖平台特有的字体信息接口。
+// 优先 nameID=1（家族名），退回 4（全名）；编码优先 UTF-16BE，
+// 再取 Mac Roman（按 Latin-1 处理）。
 inline std::string font_family_from_file(const std::string& path) {
 #ifdef AINO_PLATFORM_WINDOWS
     const int path_units = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path.data(), int(path.size()), nullptr, 0);
@@ -3034,21 +3029,13 @@ inline std::string default_ui_font_family() {
 
 class GdiTextRenderer : public TextRenderer {
 public:
-    void init(float dpi, const std::string& family, const std::string& mono) override {
-        dpi_ = dpi <= 0.0f ? 1.0f : dpi;
+    void init(float, const std::string& family, const std::string& mono) override {
         family_ = family.empty() ? default_ui_font_family() : family;
         mono_   = mono.empty() ? std::string("Consolas") : mono;
         metric_dc_ = CreateCompatibleDC(nullptr);
         SetBkMode(metric_dc_, TRANSPARENT);
     }
-    // 当前 DC 上"已经设置好"的 GDI 状态。文字是每帧调用最多的图元（一页上百段），
-    // 每段都做 SelectObject + SetBkMode + SetTextColor 再逐个还原，光这 6 次
-    // 往返就占掉每段 30µs 里的一大半 —— 而相邻两段文字 90% 概率用同一个字体
-    // 和同一种颜色。记住上次设过什么，相同就跳过。
-    //
-    // 不还原是有意的：这个 DC 是后备缓冲的内部 DC，Canvas 的图形全是纯内存
-    // 光栅（不碰 GDI 状态），所以留给下一段文字复用是安全的。换了 DC（resize
-    // 重建 DIB）就整体失效重设。
+    // 后备缓冲 DC 的状态跨文字调用复用；CPU 图元不修改它，DC 重建时缓存失效。
     HDC      cur_dc_ = nullptr;
     HFONT    cur_font_ = nullptr;
     COLORREF cur_color_ = 0xFFFFFFFF;
@@ -3094,8 +3081,7 @@ public:
     }
     float measure_impl(const std::string& utf8, float size, int weight, bool mono) {
         if (utf8.empty()) return 0.0f;
-        // 同一帧里同一段文字会被反复测量（居中/右对齐/省略号试排），跨帧更是
-        // 完全重复。缓存掉这次 GDI 往返，命中率接近 100%。
+        // 对齐和省略号试排会重复测量，缓存结果以减少 GDI 调用。
         const uint64_t fk = font_key(size, weight, 0, mono);
         const uint64_t h = hash_key(fk, utf8);
         auto it = measure_cache_.find(h);
@@ -3168,23 +3154,17 @@ public:
         to_wide_into(utf8, w);
         const int tx = int(std::floor(x + 0.5f)), ty = int(std::floor(y_top + 0.5f));
         if (clip.w >= 0.0f) {
-            // ETO_CLIPPED 让 GDI 自己裁 —— 省掉 SaveDC/IntersectClipRect/RestoreDC
-            // 三次 DC 往返（文字是每帧调用最多的图元，这三次很有感）。
+            // ETO_CLIPPED 无需保存和恢复 DC 裁剪状态。
             RECT rc{ int(std::floor(clip.x)), int(std::floor(clip.y)),
                      int(std::ceil(clip.right())), int(std::ceil(clip.bottom())) };
             ExtTextOutW(dc, tx, ty, ETO_CLIPPED, &rc, w.c_str(), UINT(w.size()), nullptr);
         } else {
             ExtTextOutW(dc, tx, ty, 0, nullptr, w.c_str(), UINT(w.size()), nullptr);
         }
-        // 状态刻意留着给下一段文字复用（见 cur_* 的注释）。
     }
 
-    // 旋转文字：GDI 用 lfEscapement 原生旋转（比"画到位图再采样"干净得多，
-    // 边缘仍是灰度 AA，不会糊）。
-    //   · 角度取负：屏幕 y 向下，而 lfEscapement 以 y 向上的逆时针为正，
-    //     要让"顺时针为正"成立就得取反；
-    //   · ExtTextOut 的参考点是**行盒左上角**，且该点在文字坐标系里定义，
-    //     所以先把中心沿旋转后的 x/y 轴各退半宽半高，得到那个角。
+    // lfEscapement 以逆时针为正，与屏幕旋转角度相反。
+    // ExtTextOut 使用行盒左上角，需将中心沿旋转后的坐标轴退半宽、半高。
     void draw_rot(Canvas& cv, const std::string& utf8, float cx, float cy,
                   float size, int weight, const Color& c, const Rect& clip, float degrees) override {
         if (utf8.empty() || c.a == 0) return;
@@ -3203,8 +3183,7 @@ public:
         HGDIOBJ old_font = SelectObject(dc, font(size, weight, esc10));
         int old_mode = SetBkMode(dc, TRANSPARENT);
         COLORREF old_color = SetTextColor(dc, RGB(c.r, c.g, c.b));
-        // 旋转路径仍然完整还原：它用的是带 escapement 的临时字体，而且调用稀疏，
-        // 缓存收益为零、还把"当前状态"搞脏（这里必须让缓存作废）。
+        // 旋转路径单独恢复 DC 状态，并使普通文字的状态缓存失效。
         cur_dc_ = dc; invalidate_dc_state();
 
         std::wstring& ws = wide_scratch();
@@ -3315,11 +3294,7 @@ private:
         HFONT hf = CreateFontW(-px, 0, esc10, esc10, weight < 0 ? FW_NORMAL : weight,
                                FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                                OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS,
-                               // 灰度 AA，不是 ClearType。试过 CLEARTYPE_QUALITY：
-                               // 在这条"画进 32bpp DIB 再 BitBlt"的路径上，GDI 给出的
-                               // 次像素边纹过重 —— 实测 21px 中文的最大通道差 174、
-                               // 8.7% 的像素带明显橙蓝彩边，比系统的 ClearType 脏得多。
-                               // 纯灰度反而干净。
+                               // GDI 回退使用灰度 AA，避免 DIB 合成中的次像素彩边。
                                ANTIALIASED_QUALITY,
                                mono ? (FIXED_PITCH | FF_MODERN) : (DEFAULT_PITCH | FF_DONTCARE),
                                to_wide(mono ? mono_ : family_).c_str());
@@ -3331,7 +3306,6 @@ private:
     HBITMAP mask_bitmap_ = nullptr;
     uint8_t* mask_pixels_ = nullptr;
     int mask_w_ = 0, mask_h_ = 0;
-    float dpi_ = 1.0f;
     std::string family_, mono_;
     std::unordered_map<uint64_t, HFONT> fonts_;
     std::unordered_map<uint64_t, std::pair<std::string, float>> measure_cache_;
@@ -4363,7 +4337,7 @@ struct Ui::Impl {
     size_t   wrap_bytes = 0;
     size_t   wrap_evictions = 0;      // 统计：被淘汰的段数（探针用）
 
-    // 单字宽度缓存：首次折行时每个码点只问一次 GDI。
+    // 缓存码点宽度，减少折行时对文字后端的重复测量。
     std::unordered_map<uint64_t, float> adv_cache;
 
     struct DeferredCall { uint64_t scope; std::function<void()> fn; };
@@ -5530,8 +5504,7 @@ inline size_t utf8_step(const std::string& s, size_t i) {
 
 inline bool is_break_space(unsigned char c) { return c == ' ' || c == '\t'; }
 
-// 单个码点的宽度（带缓存）。折行时逐字量宽是热点：没有这层缓存，每个字
-// 都要走一次 measure → 哈希 → 字符串比较（首次还要一次 GDI 往返）。
+// 按字号、字重和码点缓存步进，避免折行时重复调用文字后端。
 inline uint64_t glyph_key(float pfs, int weight, uint32_t cp) {
     const uint64_t q = uint64_t(uint32_t(int(pfs * 4.0f + 0.5f)));
     return (q << 40) ^ (uint64_t(uint32_t(weight & 0xFFFF)) << 24) ^ uint64_t(cp);
@@ -5748,7 +5721,7 @@ void Ui::draw_text(const std::string& text, const Rect& box, const Color& c, con
     const float inv = 1.0f / std::max(impl->scale * tscale, 0.0001f);
 
     // ---- 旋转路径 ----
-    // 每一行按自己的中心点定位，交给 GDI 用 lfEscapement 原生旋转。
+    // 每行按自身中心定位，由平台文字后端完成旋转。
     // 多行也能转：行的排列方向在局部坐标系里仍然是竖着往下，整块一起转。
     if (impl->xf_rotated()) {
         const float angle = impl->xf_angle() * 57.2957795f;
@@ -5776,7 +5749,7 @@ void Ui::draw_text(const std::string& text, const Rect& box, const Color& c, con
         return;
     }
 
-    // 快路径：单行 + 不换行 —— 绝大多数调用走这里，行为与从前逐字节一致。
+    // 无换行的单行文字直接测量、定位和绘制。
     if (!st.wrap && text.find('\n') == std::string::npos) {
         const float tw = impl->text->measure(text, pfs, weight);
         float x = pb.x;
@@ -5804,8 +5777,7 @@ void Ui::draw_text(const std::string& text, const Rect& box, const Color& c, con
     else if (st.valign == VAlign::Top) y0 = pb.y;
     else                               y0 = pb.bottom() - total;
 
-    // 只画落在裁剪区里的行。滚动区的长文档里一屏通常只有几十行可见，
-    // 但 lines 可能上万行；全量交给 GDI 是纯浪费（每行一次 UTF-8→UTF-16 转换）。
+    // 只绘制裁剪区内的行，避免为不可见内容调用文字后端。
     int i0 = 0, i1 = n - 1;
     if (step > 0.01f) {
         i0 = detail::clampi(int(std::floor((clip.y - y0) / step)) - 1, 0, n - 1);
@@ -6410,12 +6382,8 @@ void Ui::code_text(const std::string& text, const Rect& box, const Style& st) {
 // =============================================================================
 //  8.9.1  代码块（只读）
 //
-//  画廊、文档站这类程序要展示源码，所以这里带一个最小词法器：拆行 → 每行切段
-//  → 逐段着色。切段不只是为了颜色，同色相邻字符合并后，一行十几次 GDI 调用
-//  能压到三五次。
-//
-//  不做完整语法解析：代码块是给人看的，颜色只用来帮眼睛分块，认错一个标识符
-//  的类别不会有什么后果。字符串/注释/数字这三类是必须正确的，其余尽力。
+//  最小词法器按行切分并着色；合并相邻同色片段以减少文字绘制调用。
+//  仅作语法高亮，不进行完整的 C++ 语法解析。
 // =============================================================================
 namespace detail {
 
@@ -12278,10 +12246,7 @@ inline void w32_destroy(Window* self) {
     // 字体先脱离 DC，再销毁后备缓冲和私有注册；Impl 析构可再次安全 release。
     if (o->text) o->text->release();
     if (s->mem_dc) {
-        // 顺序有讲究：DeleteObject 对"仍被选进 DC 的位图"会失败，而 DC 又要
-        // 在没有位图选着的时候删。所以：
-        //   换入 1×1 替身 → 删被换出的后备位图 → 删 DC（顺带释放替身）→ 删替身。
-        // 旧写法只做了第一步和 DeleteDC，那个替身一直删不掉（每窗口漏一个 GDI 位图）。
+        // GDI 位图被选入 DC 时不能删除；先换出后备位图，销毁 DC 后再释放替身。
         HBITMAP tmp = CreateCompatibleBitmap(s->mem_dc, 1, 1);
         if (tmp) {
             HBITMAP old = reinterpret_cast<HBITMAP>(SelectObject(s->mem_dc, tmp));
