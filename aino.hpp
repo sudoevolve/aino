@@ -204,8 +204,7 @@ struct Rect {
     Rect inset(float dx, float dy) const { return Rect(x + dx, y + dy, w - 2 * dx, h - 2 * dy); }
     // 向外扩张，等价于 inset(-d)。
     Rect outset(float d) const { return Rect(x - d, y - d, w + 2 * d, h + 2 * d); }
-    // 交集。完全不相交时返回宽高都为 0 的矩形（empty() 为真）。
-    // 裁剪区的交叠、以及"这个控件还剩多少可见"都靠它。
+    // 交集；不重叠的维度归零，结果满足 empty()。
     Rect intersect(const Rect& o) const {
         const float x0 = x > o.x ? x : o.x;
         const float y0 = y > o.y ? y : o.y;
@@ -226,7 +225,6 @@ struct Rect {
     Rect cut_right(float amount) { w -= amount; return Rect(x + w, y, amount, h); }
     Rect cut_top(float amount) { Rect r(x, y, w, amount); y += amount; h -= amount; return r; }
     Rect cut_bottom(float amount) { h -= amount; return Rect(x, y + h, w, amount); }
-    // 水平 / 垂直内边距后的可用区
 };
 
 enum class Align  { Left, Center, Right };
@@ -1370,12 +1368,7 @@ extern char** environ;
 #  include <time.h>
 #endif
 
-#include <cmath>
-#include <cstring>
-#include <cstdio>
-#include <cstdlib>
 #include <cstdarg>
-#include <algorithm>
 #include <chrono>
 #include <list>
 #include <limits>
@@ -2511,9 +2504,7 @@ inline float rrect_sdf(float px, float py, const Rect& r, float rad) {
     return std::sqrt(mx * mx + my * my) + std::min(std::max(qx, qy), 0.0f) - rr;
 }
 
-// 内阴影：沿内边缘向里衰减的一圈暗带。
-// macOS 的输入框、复选框、表格底都是"凹"下去的 —— 靠的就是这种内阴影，
-// 只描一圈边框是画不出凹陷感的（那只会像 Web 的 input）。
+// 内阴影沿圆角矩形内边缘向里衰减，用于控件的凹面效果。
 inline void raster_rrect_inner(Canvas& cv, const Rect& r, float rad, float blur,
                                const Color& c, float dy) {
     if (c.a == 0 || blur <= 0.01f) return;
@@ -2551,8 +2542,7 @@ inline void raster_rrect_inner(Canvas& cv, const Rect& r, float rad, float blur,
 
 // 阴影轮廓边界的覆盖率为 50%；blur 对应高斯 σ = blur/2。使用 logistic 查表近似累积分布，避免逐像素 exp。
 //
-// 查表放在函数外的 MAGIC STATIC 里：C++11 起它的初始化是线程安全的。
-// 早先用手工 `init` 标志，两个线程（画廊的素材窗口就走这条路）同时首次调用会竞争。
+// 函数局部静态对象保证跨线程首次调用时安全初始化。
 struct ShadowCurve {
     float tab[65];
     ShadowCurve() {
@@ -2580,20 +2570,9 @@ inline float shadow_cov(float u) {
 // -----------------------------------------------------------------------------
 //  投影掩膜缓存
 //
-//  掩膜里每个像素只取决于三件事：矩形在包围盒内的**亚像素相位**、矩形宽高、
-//  圆角与模糊半径。与颜色、与屏幕位置都无关（距离场是平移不变的）。所以一个
-//  弹窗的掩膜从第二帧起可以整块复用 —— 挡住的是逐像素的 sqrt。
-//
-//  为什么值得做：level2 投影（dialog/sheet/drawer 用 blur 90）在 480×300 上
-//  实测 3.92 ms/帧，是整帧最大单项；而它每帧的形状一个像素都没变。
-//
-//  为什么不存 8 位：软阴影的 alpha 跨度只有 0..≈1，8 位量化在渐变段会让整块
-//  阴影出现台阶（马赫带）。16 位把误差压到输出端 1 LSB 以内，实测与直接计算
-//  的逐像素最大差 ≤1。
-//
-//  内存：按 16 位存。480×300 / blur90 的掩膜是 723×543×2 ≈ 785 KiB。
-//  单块超过 kMaskCap 就退回逐像素直算（整窗尺寸的投影属于罕见路径，不值得为它
-//  常驻几 MB）；总量超过 kBudget 按最久未用淘汰。
+//  按亚像素相位、矩形尺寸、圆角和模糊半径缓存，颜色与整像素平移不影响掩膜。
+//  16 位覆盖率减少软阴影渐变的量化台阶；单块超预算时直接计算，
+//  总量超预算时淘汰最久未用的掩膜。
 // -----------------------------------------------------------------------------
 struct ShadowMask {
     int w = 0, h = 0;
@@ -2617,12 +2596,12 @@ struct ShadowCache {
 };
 
 inline ShadowCache& shadow_cache() {
-    // 每个渲染线程一份：画廊的素材窗口在独立线程里画自己的帧。
+    // 线程独占缓存，渲染期间无需加锁。
     static thread_local ShadowCache c;
     return c;
 }
 
-// 直算路径：掩膜太大不进缓存时走这里（原实现，逐像素求距离场）。
+// 掩膜超预算时逐像素计算距离场。
 inline void raster_shadow_direct(Canvas& cv, const Rect& s, float rad, float blur, const Color& c) {
     const float inv_blur = 1.0f / blur;
     // 拖尾截断到 ±1.35·blur：该处覆盖率为 1%，肉眼不可见。
@@ -2671,8 +2650,7 @@ inline void raster_shadow(Canvas& cv, const Rect& r, float rad, float blur, cons
     }
 
     if (!hit) {
-        // 腾位置：先按最久未用淘汰，再插入。插入前就把这块算出来 —— 算的时候
-        // 不持任何锁，也不看画布。
+        // 插入前按最久未用顺序腾出缓存空间。
         size_t used = 0;
         for (const ShadowMask& m : cache.slots) used += m.a.size() * sizeof(uint16_t);
         while (!cache.slots.empty() && (cache.slots.size() >= ShadowCache::kSlots
@@ -4049,23 +4027,17 @@ struct Ui::Impl {
     Cursor cursor = Cursor::Arrow;
     // AINO_PROF=1 时按图元分项累计耗时，定位"这一帧花在哪"。
     bool     prof_on = false;
-    uint64_t pf_fill_us = 0, pf_stroke_us = 0, pf_text_us = 0,
-             pf_circle_us = 0, pf_shadow_us = 0, pf_measure_us = 0;
-    uint32_t pf_fill_n = 0, pf_stroke_n = 0, pf_text_n = 0,
-             pf_circle_n = 0, pf_shadow_n = 0, pf_measure_n = 0;
+    uint64_t pf_fill_us = 0, pf_stroke_us = 0, pf_text_us = 0, pf_circle_us = 0;
+    uint32_t pf_fill_n = 0, pf_stroke_n = 0, pf_text_n = 0, pf_circle_n = 0;
     // 面积/字符数：用来分"面积大"还是"每像素慢" —— 只有耗时没有面积，
     // 没法判断该优化算法还是该少画。
-    uint64_t pf_fill_px = 0, pf_stroke_px = 0, pf_text_ch = 0;
+    uint64_t pf_fill_px = 0, pf_text_ch = 0;
 
     Canvas* canvas = nullptr;
     TextRenderer* text = nullptr;
 
     // ---- 布局测量模式（见 Ui::begin_measure）----
-    // 置位后图元与命中测试都只把 box 并进 measure_acc，不落地。
-    // 两重保险：图元与命中测试在入口判 measure_on；同时 begin_measure 会把
-    // canvas 摘成 null —— 绕过图元直接 raster_* 的控件（rating / spinner /
-    // sparkline 的 area 填充）只要判了空就不会落地。sparkline 当初就是只靠
-    // "每个控件自己记得判 measure_on"漏掉的：它在屏幕左上角留下了一块折线。
+    // 图元与命中测试仅累计边界；同时摘除画布，阻止直接光栅化路径落笔。
     bool measure_on = false;
     bool measure_any = false;
     Rect measure_acc{};
@@ -4077,20 +4049,13 @@ struct Ui::Impl {
         Rect q = r;
         // 只应用测量期间新增的裁剪，外层视口不能裁掉待测的屏幕外内容。
         for (size_t i = measure_clip_depth; i < clip_logic.size(); ++i) {
-            const Rect& clip = clip_logic[i];
-            const float x0 = std::max(q.x, clip.x), y0 = std::max(q.y, clip.y);
-            const float x1 = std::min(q.right(), clip.right()), y1 = std::min(q.bottom(), clip.bottom());
-            if (x1 <= x0 || y1 <= y0) return;
-            q = Rect(x0, y0, x1 - x0, y1 - y0);
+            q = q.intersect(clip_logic[i]);
+            if (q.empty()) return;
         }
-        // 滚动区里的内容只算**视口内**的部分：内层列表画了 20 行、视口只有 164px，
-        // 全算进来会把卡片撑成 600px（滚动区的内容天生超出，这正是它存在的理由）。
+        // 滚动内容只按视口内的可见部分参与外层布局测量。
         if (!scroll_stack.empty()) {
-            const Rect& cb = scroll_stack.back().box;
-            const float x0 = std::max(q.x, cb.x), y0 = std::max(q.y, cb.y);
-            const float x1 = std::min(q.right(), cb.right()), y1 = std::min(q.bottom(), cb.bottom());
-            if (x1 <= x0 || y1 <= y0) return;
-            q = Rect(x0, y0, x1 - x0, y1 - y0);
+            q = q.intersect(scroll_stack.back().box);
+            if (q.empty()) return;
         }
         if (q.w <= 0.0f && q.h <= 0.0f) return;
         if (!measure_any) { measure_acc = q; measure_any = true; return; }
@@ -4106,9 +4071,7 @@ struct Ui::Impl {
     uint64_t active = 0;          // 正在被按住的控件
     uint64_t active_scope_id = 0;
     uint64_t hot_scope_id = 0;
-    // 本帧的按下已经被谁领走了。一帧里可能有多个控件同时包含指针位置
-    // （叠放的卡片、滚出视口但还压在页脚下面的列表行），而"按下"这个事件
-    // 只属于其中一个 —— 否则一次点击会被画两次、动两个状态。
+    // 同一按下事件只允许一个控件认领，防止重叠控件重复响应。
     bool press_taken = false;
     uint64_t next_hot = 0;
     uint64_t next_hot_scope_id = 0;
@@ -4132,10 +4095,7 @@ struct Ui::Impl {
         return false;                                 // 空白 → 空白
     }
 
-    // 有些控件只看指针位置、根本不产生 interact：spinner / skeleton 的悬停动画、
-    // tooltip / hover_card 的锚点、split_pane 的分隔条。它们不登记的话，
-    // "指针移动不重绘"会连它们一起冻住 —— 鼠标压上去转圈也不转。
-    // 登记成"悬停区域"就行：进出这些矩形会排帧，区域内部移动仍然跳过。
+    // 无 interact 调用的控件也需登记悬停区，保证进出区域时触发重绘。
     bool next_region_hit = false;
     void hover_region(const Rect& r) {
         if (measure_on || r.w <= 0.0f || r.h <= 0.0f) return;
@@ -4152,9 +4112,7 @@ struct Ui::Impl {
     void* focus = nullptr;        // 当前获得键盘焦点的控件
     uint64_t focus_id = 0;
     uint64_t focus_scope_id = 0;
-    // 焦点是**鼠标点出来**的还是键盘走出来的。macOS 只有键盘焦点画焦点环：
-    // 点一下按钮就留一圈蓝（Web 的 :focus-visible 之外的默认行为）很有"网页感"，
-    // 而文本类控件点进去本来就有环，所以它们照旧画。
+    // 普通控件仅为键盘焦点绘制焦点环；文本编辑控件单独处理焦点外观。
     bool focus_by_mouse = false;
 
     // 文本编辑状态
@@ -4218,16 +4176,8 @@ struct Ui::Impl {
     detail::WidgetStateTable<TextLines> text_lines;
     uint64_t text_lines_serial = 0;
 
-    // 本帧 interact() 的调用序号。立即模式下"调用顺序 = 绘制顺序 = 层级"，
-    // 序号小的先画、在下面，所以它可以直接当 z 序用。每帧归零重数。
-    //
-    // 帧末的 deferred 弹层是个例外：它们视觉上在最上面，但序号落在**所有**普通
-    // 控件之后，光比大小分不清"弹层自己的内容"和"弹层之后画的普通控件"（后者
-    // 也在弹层下面，理应被挡住）。所以 end_frame() 起跑 deferred 之前把 seq 抬到
-    // Z_FRAME_END，给帧末层划出一段独立的序号区：
-    //   普通控件 [1, Z_FRAME_END)      帧末弹层内容 [Z_FRAME_END, ...)
-    // 弹层登记闸门时用 Z_FRAME_END 当层级号，于是普通控件"怎么画都"低于弹层，
-    // 而弹层内容自己永远在上面。见 gate_claim() 的注释。
+    // 每帧的交互调用序号对应绘制层级。普通控件使用 [1, Z_FRAME_END)，
+    // 帧末浮层使用 [Z_FRAME_END, ...)，避免后调用的普通控件越过浮层输入闸门。
     static constexpr uint64_t Z_FRAME_END = 1ull << 40;
     uint64_t seq = 0;
 
@@ -4245,10 +4195,7 @@ struct Ui::Impl {
     };
 
     // ---- 浮层输入闸门 ----
-    // 立即模式的绘制顺序决定视觉层级，交互却按调用顺序处理：最后画的对话框
-    // 其实最晚拿到点击，于是点遮罩会连带点到底下的按钮（穿透）。
-    // 这里反过来 —— 上一帧登记过的浮层决定本帧谁能接收输入。
-    // 浮层可能在普通控件之后调用，需使用上一帧记录提前阻挡输入。
+    // 浮层可能晚于普通控件调用，使用上一帧的区域与层级记录提前阻挡输入。
     // 槽位数：一次只能有 8 个"可交互区"被放行。一个浮层通常占 2~3 个
     // （触发器 + 面板 + 面板里的按钮），所以这够 popover + dialog + drawer
     // 同时开着。超出的 claim 会被丢弃 —— 表现为那个区域点不动，不会崩。
@@ -4345,13 +4292,7 @@ struct Ui::Impl {
 
     // 布局栈
     std::vector<Rect> clips;
-    // 裁剪区的**逻辑坐标**副本。clips 存的是物理矩形（已经过变换与 DPI 缩放），
-    // 而命中测试用的是逻辑坐标，两套对不上，所以并行记一份。
-    //
-    // 为什么命中必须看裁剪：滚动区把内容裁到视口，可是**裁剪只发生在绘制阶段** ——
-    // 列表溢出视口的那些行照样按坐标参与 interact()。gallery 的侧边栏一旦滚到中段，
-    // 页脚（主题按钮）那一片下面就压着十几行看不见的导航项，点按钮会被最下面那行
-    // 抢走：页面莫名切走，按钮一点反应没有。
+    // 与物理绘制裁剪并行维护逻辑裁剪，防止不可见的滚动项参与命中测试。
     std::vector<Rect> clip_logic;
     Rect clip_logic_cur;
     bool clip_logic_on = false;
@@ -4359,13 +4300,7 @@ struct Ui::Impl {
     void recompute_clip_logic() {
         if (clip_logic.empty()) { clip_logic_on = false; clip_logic_cur = Rect(); return; }
         Rect c = clip_logic[0];
-        for (size_t i = 1; i < clip_logic.size(); ++i) {
-            const float x0 = std::max(c.x, clip_logic[i].x);
-            const float y0 = std::max(c.y, clip_logic[i].y);
-            const float x1 = std::min(c.right(), clip_logic[i].right());
-            const float y1 = std::min(c.bottom(), clip_logic[i].bottom());
-            c = Rect(x0, y0, std::max(0.0f, x1 - x0), std::max(0.0f, y1 - y0));
-        }
+        for (size_t i = 1; i < clip_logic.size(); ++i) c = c.intersect(clip_logic[i]);
         clip_logic_cur = c;
         clip_logic_on = true;
     }
@@ -4418,11 +4353,7 @@ struct Ui::Impl {
         if (clips.empty()) { effective_clip = Rect(0, 0, -1, -1); }
         else {
             Rect c = clips[0];
-            for (size_t i = 1; i < clips.size(); ++i) {
-                float x0 = std::max(c.x, clips[i].x), y0 = std::max(c.y, clips[i].y);
-                float x1 = std::min(c.right(), clips[i].right()), y1 = std::min(c.bottom(), clips[i].bottom());
-                c = Rect(x0, y0, std::max(0.0f, x1 - x0), std::max(0.0f, y1 - y0));
-            }
+            for (size_t i = 1; i < clips.size(); ++i) c = c.intersect(clips[i]);
             effective_clip = c;
         }
         if (canvas) {
@@ -4849,7 +4780,6 @@ struct Interact {
     bool pressed = false;    // 本帧刚按下
     bool held = false;       // 持续按住
     bool clicked = false;    // 本帧完成一次点击
-    bool double_clicked = false;
 };
 
 inline Interact interact(Ui::Impl* im, uint64_t id, const Rect& r, bool enabled) {
@@ -4892,7 +4822,7 @@ inline Interact interact(Ui::Impl* im, uint64_t id, const Rect& r, bool enabled)
     if (im->active == id) {
         res.held = in.down[0];
         if (in.released[0]) {
-            if (inside) { res.clicked = true; res.double_clicked = in.double_click; }
+            if (inside) res.clicked = true;
             im->active = 0;
         }
     }
@@ -5077,7 +5007,6 @@ void Ui::draw_image(const Image& image, const Rect& box) {
 
 void Ui::stroke_rect(const Rect& r, const Color& c, float radius, float width) {
     detail::ProfTick _pt(&impl->pf_stroke_us, &impl->pf_stroke_n, impl->prof_on);
-    if (impl->prof_on) impl->pf_stroke_px += uint64_t(std::max(r.w, 0.0f) * std::max(r.h, 0.0f) * impl->scale * impl->scale);
     if (impl->measure_on) { if (c.a != 0 && !r.empty()) impl->measure_add(r); return; }
     if (!impl->canvas || c.a == 0 || r.empty()) return;
     const float w = std::max(impl->xf_len(width), 0.6f);
@@ -5708,13 +5637,7 @@ void Ui::draw_text(const std::string& text, const Rect& box, const Color& c, con
 
     // 文字裁剪到自身布局区域，防止内容越过容器边界。
     Rect clip = impl->effective_clip;
-    if (clip.w >= 0.0f) {
-        const float x0 = std::max(clip.x, pb.x), y0 = std::max(clip.y, pb.y);
-        const float x1 = std::min(clip.right(), pb.right()), y1 = std::min(clip.bottom(), pb.bottom());
-        clip = Rect(x0, y0, std::max(x1 - x0, 0.0f), std::max(y1 - y0, 0.0f));
-    } else {
-        clip = pb;
-    }
+    clip = clip.w >= 0.0f ? clip.intersect(pb) : pb;
     if (clip.w <= 0.0f || clip.h <= 0.0f) return;
 
     // 逻辑单位换算（旋转路径里按逻辑坐标定位，再映射中心点）
@@ -7635,8 +7558,7 @@ bool Ui::select(const std::vector<std::string>& items, int* index, const Rect& b
 
     bool changed = false;
     if (in.clicked) { open = !open; impl->flags[id] = open ? 1.0f : 0.0f; }
-    // Esc 关闭列表。网页端的 Select 支持，桌面端更必须有 —— 否则打开之后
-    // 只能靠点外部来收，键盘用户没有出路。
+    // Esc 允许在不改变选中项的情况下关闭列表。
     if (open && impl->input.key_pressed[KEY_ESC]) { open = false; impl->flags[id] = 0.0f; }
 
     const float t_hover = detail::animate_value(impl, id * 53u + 1u, (in.hovered || open) ? 1.0f : 0.0f, 18.0f);
@@ -7673,10 +7595,7 @@ bool Ui::select(const std::vector<std::string>& items, int* index, const Rect& b
         if (ly + list_h > height() - 4.0f) ly = std::max(4.0f, box.y - 4.0f - list_h);
         Rect list(box.x, ly, box.w, list_h);
 
-        // ---- 逐项交互：必须在**帧内**做完 ----
-        // 早先把交互放在 deferred 里，写回的是调用方栈上的 int*（帧末早就出栈了），
-        // 而且 changed 永远是 false —— 表现就是"点了没反应"。menu 也是这么处理的：
-        // 交互帧内、绘制帧末。
+        // 选择和返回值在本次调用内结算；帧末回调仅绘制，不持有调用方的局部指针。
         const float pad = 4.0f;
         std::vector<Rect>    rects(items.size());
         std::vector<uint64_t> ids(items.size());
@@ -8934,8 +8853,7 @@ void Ui::tooltip(const Rect& anchor, const std::string& text, const Style& st) {
     if (y < 4.0f) y = anchor.bottom() + 7.0f;          // 上方放不下就翻到下方
     x = detail::clampf(x, 4.0f, std::max(4.0f, width() - w - 4.0f));
 
-    const Style st_copy = st;
-    deferred([this, x, y, w, h, text, fs, th, st_copy]() mutable {
+    deferred([this, x, y, w, h, text, fs, th, st_copy = st]() {
         const Rect box(x, y, w, h);
         detail::pop_shadow(*this, box, 5.0f, th, 0);
         fill_rect(box, !st_copy.bg.is_none() ? st_copy.bg : th.tooltip_bg, 5.0f);
@@ -9033,8 +8951,7 @@ bool Ui::menu(const std::string& label, const std::vector<std::string>& items,
         if (chosen < 0 && !closing) {
             impl->gate_claim(box, z_first);
             impl->gate_claim(list, Impl::Z_FRAME_END);
-            std::vector<std::string> items_copy = items;
-            deferred([this, list, rects, ids, hov, items_copy, fs]() mutable {
+            deferred([this, list, rects, ids, hov, items_copy = items, fs]() {
                 detail::paint_menu(*this, list, items_copy, rects, ids, hov, -1, false, fs);
             });
         }
@@ -9181,8 +9098,7 @@ MenuPick Ui::menubar(const std::vector<std::string>& labels,
         const bool closing = (impl->input.pressed[0] || impl->input.pressed[1])
                           && !in_list && !in_bar;
 
-        std::vector<std::string> litems = src;
-        deferred([this, list, rects, ids, lhov, litems, fs]() mutable {
+        deferred([this, list, rects, ids, lhov, litems = src, fs]() {
             detail::paint_menu(*this, list, litems, rects, ids, lhov, -1, false, fs);
         });
 
@@ -9218,14 +9134,10 @@ bool Ui::dialog(const std::string& title, const std::string& body, bool* open,
     if (!box.contains(kin.mouse.x, kin.mouse.y) && (kin.pressed[0] || kin.pressed[1])) dismiss = true;
     if (kin.key_pressed[KEY_ESC]) dismiss = true;
 
-    // 绘制：面板 + 投影（**不铺整屏黑幕** —— macOS 的模态只是窗口失去焦点，
-    // 不会被压暗；整屏半透明黑是 Web Dialog 的 overlay）
+    // 面板与投影提供层次，不铺整屏遮罩。
     detail::pop_shadow(*this, box, rad, th, 2);
     fill_rect(box, !st.bg.is_none() ? st.bg : th.popover_bg, rad);
-    // 面板不描边：macOS 靠投影与底色分层，一圈 1px 会让它看起来像 Web 的卡片
-
-    // 文字必须裁在面板里 —— 正文一长就会横着爬出去（溢出到遮罩上的字最难发现，
-    // 因为遮罩本身是半透明黑，看起来只是"有点脏"）。
+    // 标题和正文均受面板裁剪约束。
     push_clip(box);
     const float title_lh = line_height(fs);
     Style hs;
@@ -10539,8 +10451,7 @@ bool Ui::context_menu(const Rect& area, const std::vector<std::string>& items,
 
     if (!close) {
         impl->gate_claim(list, Impl::Z_FRAME_END);
-        std::vector<std::string> items_copy = items;
-        deferred([this, list, rects, ids, hov, items_copy, fs]() mutable {
+        deferred([this, list, rects, ids, hov, items_copy = items, fs]() {
             detail::paint_menu(*this, list, items_copy, rects, ids, hov, -1, false, fs);
         });
     }
@@ -10696,14 +10607,9 @@ bool Ui::combobox(const std::vector<std::string>& items, int* index,
         close = true;
     }
 
-    // ---- 帧末绘制 ----
-    const Theme th_c = th;
-    std::vector<std::string> items_c = items;
-    std::vector<int> vis_c = vis;
-    const std::string query_c = query;
-    const int hi_c = hi;
-    const int sel_c = *index;
-    deferred([this, list, sr, rad, item_h, fs, th_c, items_c, vis_c, query_c, hi_c, sel_c, rows]() {
+    // 帧末回调按值持有快照，调用方和控件状态可在返回后继续变化。
+    deferred([this, list, sr, rad, item_h, fs, th_c = th, items_c = items, vis_c = vis,
+              query_c = query, hi_c = hi, sel_c = *index, rows]() {
         // 容器和 menu 是同一套：r10、Quaternary 投影、1px 分隔线
         const float lrad = 10.0f;
         detail::pop_shadow(*this, list, lrad, th_c, 0);
@@ -10846,14 +10752,8 @@ inline ScrollbarGeom scrollbar_geom(const Rect& box, float offset, float max_off
     return g;
 }
 
-// macOS 的滚动条是 **overlay**：只在滚动 / 悬停时出现，停手约 0.9 秒后淡出。
-// 常驻的细条是 Windows 与浏览器的习惯 —— 一条永远挂在那里的 3px 竖线，是
-// "这是个网页控件"最直白的提示。activity 记在 flags 里（按滚动区 id 区分）。
-//
-// 四个状态槽（偏移 / 激活时刻 / 上次偏移 / 拖动抓点）全部从**滚动区自己的 id**
-// 派生。早先 alpha / prev / grab 走 scrollbar_id()（它会在"栈顶 box 相同"时
-// 悄悄换成滚动区 id），而 end_scroll() 又自己拼一套 hash_combine —— 两套键只是
-// 碰巧相等，改任一处的键名就会漂。
+// Overlay 滚动条在滚动或悬停时出现，停手 0.9 秒后淡出。
+// 激活时刻、上次偏移和拖动抓点均从滚动区 id 派生，统一状态归属。
 inline uint64_t scrollbar_slot(uint64_t id, const char* kind) {
     return hash_combine(id, hash_string(kind));
 }
@@ -10904,8 +10804,7 @@ inline bool scrollbar_interact(Ui::Impl* ui, uint64_t id, const Rect& box, float
     return on_track;
 }
 
-// 画一次滚动条：夹偏移 → 吃交互 → 判"刚动过" → 淡出。
-// end_scroll() 和 scroll_bar() 走同一份实现（早先两处各写一遍，连 prev 的键都不同）。
+// end_scroll() 与 scroll_bar() 共用交互、偏移钳制和淡出逻辑。
 struct ScrollbarDraw {
     float offset = 0.0f;
     bool  need_frame = false;   // 淡出中途，需要下一帧继续推进
@@ -11213,28 +11112,18 @@ struct Window::Impl {
     // 上一帧的时刻（毫秒）。每窗口独立 —— 见 render() 里的说明。
     uint64_t last_frame_ms = 0;
     std::chrono::steady_clock::time_point next_frame_at{};
-    // 上一帧的"再要一帧"是组件自己提的（spinner / 光标闪烁 / hover 插值），
-    // 而不是用户输入触发的。主循环靠它决定要不要按 60fps 节流：
-    // 区分不出来的话，只要有一个连续动画在跑，need_frame 就恒为真 →
-    // 主循环退化成满速重绘（实测空闲 CPU 98%）。
+    // 组件请求的连续重绘单独节流，避免动画令主循环忙等。
     bool self_repaint = false;
     // 连续动画的重绘预算（毫秒/帧）。默认 16ms ≈ 60fps；调大可显著降低
     // spinner / 光标闪烁这类常驻动画的 CPU（代价是动画帧率下降）。
     uint32_t anim_budget_ms = 16;
-    // 上一帧是不是"只因为指针移动才要重画"的。这类帧单独按 move_budget_ms
-    // 合并；拖动（active != 0）、动画、点击、键盘、重绘请求都不走这个预算。
-    //
-    // 现在指针移动本身已经按"悬停目标变没变"过滤过了（见 Impl::hover_would_change），
-    // 能被排出来的帧必然真的会改变画面，所以默认不再额外降频（16ms 与动画同一档）。
-    // 留这个字段是给"极低功耗"场景用的：调到 33/50 就是 30/20fps 的悬停反馈。
+    // 仅由悬停变化触发的帧按 move_budget_ms 合并；拖动、点击与键盘输入不受此预算限制。
     bool move_only = false;
     uint32_t move_budget_ms = 16;
     // 关掉"同一控件内移动不重绘"的优化。只有一种应用需要：
     // 帧回调里画了跟着指针跑的东西（自定义准星、拖影），又不经过任何控件。
     bool hover_skip = true;
-    // AINO_FRAME_LOG=1 时把每帧渲染耗时打到 stderr，用来定位"谁在吃 CPU"。
-    // 值是文件路径时写文件 —— WIN32 子系统的程序没有控制台，stderr 是无效句柄，
-    // 重定向到文件也拿不到任何输出（实测：0 字节），而示例程序全是 WIN32 子系统。
+    // AINO_FRAME_LOG=1 输出到 stderr；指定路径则写文件，适用于没有控制台的 Windows 程序。
     bool frame_log = false;
     struct FileCloser { void operator()(std::FILE* file) const { std::fclose(file); } };
     std::unique_ptr<std::FILE, FileCloser> frame_log_out;
@@ -11402,10 +11291,7 @@ void Window::render(const std::function<void(Ui&)>& frame) {
 }
 Ui&   Window::ui() { return impl->ui; }
 void  Window::set_theme(const Theme& t) {
-    // 与"渲染实际在用的那份主题"比较（不是 Window 自己的副本，否则用户直接改
-    // ui.set_theme() 之后这里会误判成"没变"）。
-    // 少了这一步，在帧回调里每帧调用 set_theme 会让 need_frame 永远为真，
-    // 主循环退化成忙等（实测 ~960fps、空闲吃满一个核）。
+    // 与 Ui 正在使用的主题比较，兼容直接调用 ui.set_theme()，并避免相同主题触发重绘。
     if (impl->ui.impl->theme.same_as(t)) { impl->theme = t; return; }
     impl->theme = t;
     impl->ui.set_theme(t);
@@ -11499,7 +11385,6 @@ struct Win32State {
     // 为什么要高度：候选窗是**挂在组合窗底下**的 —— 输入法自己算，我们的
     // ImmSetCandidateWindow 说了不算。所以想让候选窗贴着输入框，就得把组合窗
     // 整体上移它自己的高度，让它的**底边**落在框底（反正它已经被我们涂透明了）。
-    HWND ime_ghost = nullptr;
     int  ime_ghost_h = 0;
 
     // 待消费的输入
@@ -11665,7 +11550,7 @@ inline void win_create_backbuffer(Win32State* s, int w, int h) {
     // 换上新的，旧的被换出后才允许删除
     HBITMAP old = reinterpret_cast<HBITMAP>(SelectObject(s->mem_dc, hb));
     if (!old || old == HGDI_ERROR) { DeleteObject(hb); return; }
-    if (old && old == s->hbmp) DeleteObject(old);
+    if (old == s->hbmp) DeleteObject(old);
     s->hbmp = hb;
     SetBkMode(s->mem_dc, TRANSPARENT);
 
@@ -11803,43 +11688,32 @@ inline void win_set_ime_pos(Win32State* s, float caret_x, float top, float botto
     api.rel_ctx(s->hwnd, himc);
 }
 
-// 微软拼音这类 TSF 输入法经 CUAS 转发时，会**自己在进程里**开一个
-// "MSCTFIME Composition" 顶层窗口画组字串。我们已经把同一串画进输入框了，
-// 两个一起出现就是重影 —— 用户截图里"框里框外各一份"就是这个。
-// 这个窗口属于本进程（不一定在 UI 线程），按 pid + 类名找出来藏掉；
-// 候选窗是另一个类（"MSCTFIME UI"），绝不能动 —— 那个我们画不了。
-struct AinoImeHideCtx { DWORD pid; void* st; };
+// TSF/CUAS 的组合窗与控件自绘的预编辑文本重复；仅隐藏本进程的
+// MSCTFIME Composition 窗口，保留 MSCTFIME UI 候选窗。
+struct AinoImeHideCtx { DWORD pid; Win32State* state; };
 
 inline BOOL CALLBACK aino_hide_ime_comp_cb(HWND w, LPARAM lp) {
+    const auto* ctx = reinterpret_cast<const AinoImeHideCtx*>(lp);
     DWORD p = 0;
     GetWindowThreadProcessId(w, &p);
-    if (p != reinterpret_cast<AinoImeHideCtx*>(lp)->pid) return TRUE;
+    if (p != ctx->pid) return TRUE;
     wchar_t cls[64];
     if (!GetClassNameW(w, cls, 64)) return TRUE;
     if (lstrcmpW(cls, L"MSCTFIME Composition") != 0) return TRUE;
 
-    // ① 先把它变成"全透明的分层窗"。这一步才是防闪烁的关键。
-    //    SW_HIDE 是**状态**操作，可输入法在每次组字更新时会再 ShowWindow 一次 ——
-    //    我们 20 ms 后才压回去，于是"亮一下、藏起来、再亮一下"。
-    //    实测：空闲时它是干净的（240 帧零变化），**每个按键**都会露出一次
-    //    （框下 11x15 的小白块），连打就是用户说的"一直闪烁"。
-    //    分层 + alpha=0 之后窗口**照旧是可见的**（输入法不会再来抢显示），
-    //    只是画不出任何像素；WS_EX_TRANSPARENT 让点击穿过去，别挡住输入框。
-    //    对不可见的窗口也照做：提前上好，等它下次亮出来时已经是透明的。
+    // 输入法可在更新时重新显示组合窗；预设透明分层样式避免再次显示时闪烁。
+    // WS_EX_TRANSPARENT 防止透明组合窗阻挡输入框点击。
     LONG_PTR ex = GetWindowLongPtrW(w, GWL_EXSTYLE);
     const LONG_PTR want = ex | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE;
     if (want != ex) SetWindowLongPtrW(w, GWL_EXSTYLE, want);
-    SetLayeredWindowAttributes(w, 0, 0, LWA_ALPHA);   // 幂等，重复调不心疼
+    SetLayeredWindowAttributes(w, 0, 0, LWA_ALPHA);
 
-    // ② 再藏一次当兜底：万一分层没生效（老主题／输入法重置样式），至少还挡得住。
+    // 分层样式未生效或被输入法重置时仍尝试隐藏。
     if (IsWindowVisible(w)) ShowWindow(w, SW_HIDE);
-    // ③ 记下它和它的高度，给定位用（见 win_set_ime_pos：候选窗贴着它的底边）。
-    if (auto* st = reinterpret_cast<Win32State*>(reinterpret_cast<AinoImeHideCtx*>(lp)->st))
-        st->ime_ghost = w;
+    // 记录组合窗高度，用于将候选窗定位到输入框底边。
     RECT gr{};
-    if (GetWindowRect(w, &gr) && gr.bottom > gr.top)
-        if (auto* st = reinterpret_cast<Win32State*>(reinterpret_cast<AinoImeHideCtx*>(lp)->st))
-            st->ime_ghost_h = int(gr.bottom - gr.top);
+    if (GetWindowRect(w, &gr) && gr.bottom > gr.top && ctx->state)
+        ctx->state->ime_ghost_h = int(gr.bottom - gr.top);
     return TRUE;
 }
 
@@ -12346,13 +12220,11 @@ inline WinPreciseTimer& win_timer() {
     return t;
 }
 
-// 每 120 帧汇总一次渲染耗时（只在 AINO_FRAME_LOG=1 时被调用）。
+// 启用 AINO_FRAME_LOG 时每 60 帧汇总一次渲染耗时。
 inline void win_frame_log(Window::Impl* o, uint64_t render_us) {
     ++o->frame_log_n;
     o->frame_log_sum += render_us;
     if (render_us > o->frame_log_worst) o->frame_log_worst = uint32_t(render_us);
-    // 60 帧一块：交互驱动的帧是零散的（拖着鼠标扫过一排控件才有几帧），
-    // 攒到 120 帧往往要等很久，探针还没采到样进程就被关掉了。
     if (o->frame_log_n >= 60) {
         std::FILE* out = o->frame_log_out ? o->frame_log_out.get() : stderr;
         const double n = double(o->frame_log_n);
@@ -12381,10 +12253,10 @@ inline void win_frame_log(Window::Impl* o, uint64_t render_us) {
                 o->ui.impl->pf_text_n ? tms * 1000.0 / double(o->ui.impl->pf_text_n / unsigned(n)) : 0.0,
                 per(o->ui.impl->pf_circle_us), o->ui.impl->pf_circle_n / unsigned(n));
             o->ui.impl->pf_fill_us = o->ui.impl->pf_stroke_us = o->ui.impl->pf_text_us = 0;
-            o->ui.impl->pf_circle_us = o->ui.impl->pf_shadow_us = 0;
+            o->ui.impl->pf_circle_us = 0;
             o->ui.impl->pf_fill_n = o->ui.impl->pf_stroke_n = o->ui.impl->pf_text_n = 0;
-            o->ui.impl->pf_circle_n = o->ui.impl->pf_shadow_n = 0;
-            o->ui.impl->pf_fill_px = o->ui.impl->pf_stroke_px = o->ui.impl->pf_text_ch = 0;
+            o->ui.impl->pf_circle_n = 0;
+            o->ui.impl->pf_fill_px = o->ui.impl->pf_text_ch = 0;
         }
         o->frame_log_n = 0; o->frame_log_sum = 0; o->frame_log_worst = 0;
         o->t_feed = o->t_cb = o->t_end = o->t_present = 0;
@@ -12773,7 +12645,6 @@ struct FcApi {
     int  (*add_bool)(void*, const char*, int) = nullptr;
     int  (*config_substitute)(void*, void*, int) = nullptr;
     void  (*default_substitute)(void*) = nullptr;
-    void* (*font_match)(void*, void*, int*) = nullptr;
     void* (*font_sort)(void*, void*, int, void*, int*) = nullptr;
     void  (*font_set_destroy)(void*) = nullptr;
     int  (*get_string)(void*, const char*, int, unsigned char**) = nullptr;
@@ -12808,7 +12679,6 @@ struct FcApi {
         add_bool          = reinterpret_cast<decltype(add_bool)>(dlsym(lib, "FcPatternAddBool"));
         config_substitute = reinterpret_cast<decltype(config_substitute)>(dlsym(lib, "FcConfigSubstitute"));
         default_substitute= reinterpret_cast<decltype(default_substitute)>(dlsym(lib, "FcDefaultSubstitute"));
-        font_match        = reinterpret_cast<decltype(font_match)>(dlsym(lib, "FcFontMatch"));
         font_sort         = reinterpret_cast<decltype(font_sort)>(dlsym(lib, "FcFontSort"));
         font_set_destroy  = reinterpret_cast<decltype(font_set_destroy)>(dlsym(lib, "FcFontSetDestroy"));
         get_string        = reinterpret_cast<decltype(get_string)>(dlsym(lib, "FcPatternGetString"));
@@ -12819,13 +12689,13 @@ struct FcApi {
         charset_destroy   = reinterpret_cast<decltype(charset_destroy)>(dlsym(lib, "FcCharSetDestroy"));
         if (!init || !pattern_create || !pattern_destroy || !add_string || !add_double
             || !add_integer || !add_bool || !config_substitute || !default_substitute
-            || !font_match || !font_sort || !font_set_destroy || !get_string || !get_integer) {
+            || !font_sort || !font_set_destroy || !get_string || !get_integer) {
             x11_trace("fontconfig: dlsym 不全，放弃");
             dlclose(lib);
             lib = nullptr;
             return false;
         }
-        init();          // 读配置文件 + 建字体缓存；失败也继续（FcFontMatch 会给一个空表）
+        init();          // 加载配置和字体缓存；后续构建会检查匹配结果。
         x11_trace("fontconfig: loaded %s -> %p", used ? used : "?", lib);
         return true;
     }
@@ -13107,10 +12977,10 @@ private:
             }
             // 第一条覆盖汉字的字体没进前 cap 条 → 手动插到主字体后面。
             if (cjk_found && cjk_pos < 0) {
-                f.files.insert(f.files.begin() + (f.files.empty() ? 0 : 1), cjk_file);
-                f.indices.insert(f.indices.begin() + (f.indices.empty() ? 0 : 1), cjk_index);
-                f.charsets.insert(f.charsets.begin() + (f.charsets.empty() ? 0 : 1), cjk_charset);
                 cjk_pos = f.files.empty() ? 0 : 1;
+                f.files.insert(f.files.begin() + cjk_pos, cjk_file);
+                f.indices.insert(f.indices.begin() + cjk_pos, cjk_index);
+                f.charsets.insert(f.charsets.begin() + cjk_pos, cjk_charset);
             }
             fc.font_set_destroy(sort);
             if (x11_trace_on())
@@ -14203,12 +14073,6 @@ inline void x11_destroy(Window* self) {
     if (s->dpy) XCloseDisplay(s->dpy);
     delete s;
     o->native = nullptr;
-}
-
-inline uint64_t x11_ticks_ms() {
-    timespec ts{};
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return uint64_t(ts.tv_sec) * 1000u + uint64_t(ts.tv_nsec / 1000000);
 }
 
 } // namespace detail
@@ -16631,10 +16495,7 @@ public:
         if (!line) return;
 
         CGContextSaveGState(ctx);
-        // 裁剪矩形必须镜像 y：这个 CGContext 是 CGBitmapContextCreate 出来的、
-        // 原点在**左下**，而 clip 是"从顶上往下量"的逻辑坐标（和 px 缓冲一致）。
-        // 不镜像的话裁剪带会落到垂直对称的位置上 —— 上方的字被切一半，靠下的字
-        // 整块被裁掉，看起来就是"只有第一行文字画出来了"。
+        // CGContext 原点在左下，Canvas 裁剪区从顶向下计量，应用裁剪前需镜像 y。
         if (clip.w >= 0.0f)
             CGContextClipToRect(ctx, CGRectMake(clip.x, CGFloat(cv.h) - clip.bottom(),
                                                 clip.w, clip.h));
@@ -16817,8 +16678,7 @@ inline void cocoa_feed_input(CocoaState* s) {
 }
 
 // --- NSView 子类的事件回调（C 函数，通过 class_addMethod 注册）---
-// 原来用 setTag:/tag 把 CocoaState* 塞进 view，但 NSView 根本没有 tag 方法
-// （那是 NSControl 的），真机上直接 unrecognized selector 崩掉。改成一张表。
+// NSView 不提供 NSControl 的 tag 接口，使用映射关联 CocoaState。
 inline std::unordered_map<void*, CocoaState*>& cocoa_view_map() {
     static std::unordered_map<void*, CocoaState*> m;
     return m;
@@ -16868,7 +16728,6 @@ inline void cocoa_mouse_down(id self, SEL, id ev) {
     if (button >= 0 && button < 3) { s->btn_down[button] = true; s->btn_pressed[button] = true; }
     s->clicks = int(oc_send<long>(ev, sel_registerName("clickCount")));
     s->owner->need_frame = true;
-    (void)ev;
 }
 
 inline void cocoa_mouse_up(id self, SEL, id ev) {
@@ -17526,7 +17385,7 @@ struct X11IconPixels {
         }
     }
 };
-inline std::string x11_icon_trim(std::string value) {
+inline std::string x11_icon_trim(const std::string& value) {
     const auto begin = value.find_first_not_of(" \t\r\n\"'");
     return begin == std::string::npos ? std::string() : value.substr(begin, value.find_last_not_of(" \t\r\n\"'") - begin + 1);
 }
@@ -18151,10 +18010,7 @@ bool Ui::system_icon(SystemIcon icon, const Rect& box, const Color& color) {
     if (mask.alpha.empty()) return false;
     const int left = int(std::floor(physical.cx() - mask.width * .5f));
     const int top = int(std::floor(physical.cy() - mask.height * .5f));
-    // 掩膜本身就在 box 之内（size ≤ min(w,h) 且居中），所以只需要裁到画布和
-    // 当前裁剪区；把裁剪算成一次区间，循环里就不再逐像素判边界。
-    // 早先是 push_clip(box) + 逐像素 blend：一枚 24×24 图标要 576 次边界判断、
-    // 两次裁剪栈重算（实测 2.1 µs），而它每帧的形状和颜色都没变。
+    // 居中的掩膜尺寸不超过 box；一次计算画布与当前裁剪区的交集，避免逐像素判界。
     Canvas& cv = *impl->canvas;
     int x0 = left, x1 = left + mask.width;
     int y0 = top,  y1 = top + mask.height;

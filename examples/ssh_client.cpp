@@ -947,10 +947,6 @@ std::vector<Profile> load_all_profiles(ProfileStore& store) {
     if (!vc.empty() && vc != ssh_config_path() && !is_machine_wide_path(vc))
         add(parse_ssh_config(vc, 2));
 
-    // 这里**只认 ssh config 文件里真正写了的东西**。
-    // 曾经还会把 VSCode settings.json 里 remote.SSH.remotePlatform 的 key 也补成卡片
-    // （那是 VSCode 的"连过哪些机器"历史记录），结果用户的 config 里只有一台，
-    // 列表里却冒出三台压根没写过的机器 —— 分不清哪个是真配置、哪个是历史残留。
     return all;
 }
 

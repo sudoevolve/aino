@@ -2354,9 +2354,6 @@ class Terminal {
     void sgr(const std::vector<int>& p);
     void csi_dispatch(char final, const std::vector<int>& p, char priv);
     void push_history();
-    int abs_to_screen(int abs_line) const {
-        return abs_line - int(hist_.size());
-    }
 };
 
 inline void Terminal::blank_row(std::vector<Cell>* r) {

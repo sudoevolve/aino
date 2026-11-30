@@ -141,7 +141,7 @@ struct App {
     bool password_visible = false;
     bool analytics = true, cloud = false, compact = true, remember = true, follow_tint = true;
     bool readonly = false, privacy = true, running = true;
-    int radio = 0, seg = 1, chart_view = 0, tab = 0, combo = 0;
+    int radio = 0, seg = 1, chart_view = 0, tab = 0;
     float vol = 44, opacity = 78, step = 12, second_step = 3, loading_left = 0, progress_phase = 0;
     float glass_blur = 16, glass_opacity = .38f, glass_corner = 24;
     float glass_x = .5f, glass_y = .5f, glass_grab_x = 0, glass_grab_y = 0;

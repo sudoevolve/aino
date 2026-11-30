@@ -1,7 +1,7 @@
 """用 cl.exe 编译单个 C++ 文件；MSVC 不可用时回退到 g++。
 
 用法：python cl_one.py <src.cpp> <out.exe> [额外库或开关...]
-默认链接 user32、gdi32、msimg32。探针保留 assert。
+默认链接 user32、gdi32、msimg32，使用优化编译；MSVC 默认定义 NDEBUG。
 通过绝对路径启动 cl.exe；g++ 回退分支转换库参数并静态链接 C++ 运行时。
 """
 

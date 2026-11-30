@@ -1,21 +1,7 @@
 ﻿name: CI
 
-# 三平台均运行：
-#   1. ci_smoke   —— 能编译、能开窗、能跑满 20 帧（冒烟）
-#   2. ci_pixels  —— 跨平台像素断言，直接从后备缓冲读像素（画得对不对）
-#   3. ci_capture —— active 生命周期；Windows / X11 额外检查原生取消事件
-#   4. ci_state_lifetime —— 隐藏保留、显式销毁及跨作用域状态隔离（无窗口）
-#
-# 现状：
-#   · Windows —— 唯一经过真桌面验证的后端，这个 job 必须绿；
-#   · Linux   —— X11 后端，靠 xvfb 虚拟屏跑，像素断言 2026-10-20 接入；
-#   · macOS   —— Cocoa 后端，像素断言同日接入。
-#   三个平台都是硬门槛，谁退步 CI 直接红。
-#
-# 为什么像素断言能跨平台：tools/verify_gallery.py 走 PrintWindow，只能 Windows；
-# tools/ci_pixels.cpp 直接读 Canvas.px（三个后端都往同一块缓冲里画），
-# 而且只断言与字形无关的性质（几何 / 颜色 / 裁剪 / 阴影 / 墨迹范围），
-# 所以 GDI / Xft / CoreText 三种字形光栅都能过。
+# 发布验收覆盖 Windows、Linux/X11 和 macOS：原生窗口冒烟、Canvas 像素性质、
+# 鼠标捕获与控件状态生命周期。像素断言检查几何与墨迹边界，不要求平台字形相同。
 
 on:
   release:
