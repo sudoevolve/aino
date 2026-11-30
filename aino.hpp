@@ -2,7 +2,7 @@
 //  aino.hpp — 单头文件 C++17 桌面 UI 库
 //
 //  立即模式 API：应用持有状态，Stack 负责顺序布局，Theme 提供语义颜色。
-//  几何图形在 CPU 缓冲内光栅化；文字使用 GDI、FreeType/X11 或 CoreText。
+//  几何图形在 CPU 缓冲内光栅化；文字使用 DirectWrite/GDI、FreeType/X11 或 CoreText。
 //  当前分支采用 macOS 风格，背景材质以模糊近似。
 //
 //  用法：仅在一个编译单元定义 AINO_IMPLEMENTATION，其余编译单元直接包含。
@@ -1307,6 +1307,7 @@ int system_icon_worker_entry(int argc, char** argv);
 #  include <windows.h>
 #  include <windowsx.h>
 #  include <wincodec.h>
+#  include <dwrite_2.h>
 #elif defined(AINO_PLATFORM_X11)
 #  include <X11/Xlib.h>
 #  include <X11/Xutil.h>
@@ -3335,6 +3336,422 @@ private:
     std::unordered_map<uint64_t, HFONT> fonts_;
     std::unordered_map<uint64_t, std::pair<std::string, float>> measure_cache_;
     std::unordered_map<uint64_t, float> lh_cache_;
+};
+// DirectWrite 只负责文字排版和软件位图栅格化，不创建 D2D/GPU 设备。
+// 动态加载系统 DLL，保持单头文件用户原有的链接命令；不可用时整条路径回退 GDI。
+template<class T> inline std::shared_ptr<T> dwrite_owned(T* object) {
+    return std::shared_ptr<T>(object, [](T* p) { if (p) p->Release(); });
+}
+
+// 私有字体集合的 loader 随渲染器存活，枚举器由 DirectWrite 以 COM 引用持有。
+// AddFontResourceEx 的 FR_PRIVATE 注册对 DirectWrite 的系统集合不可见。
+class DwriteFontLoader : public IDWriteFontCollectionLoader {
+    class Enumerator : public IDWriteFontFileEnumerator {
+        std::atomic<ULONG> refs_{1};
+        std::shared_ptr<IDWriteFontFile> file_;
+        bool visited_ = false;
+        bool current_ = false;
+    public:
+        explicit Enumerator(std::shared_ptr<IDWriteFontFile> file) : file_(std::move(file)) {}
+        HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) override {
+            if (!out) return E_POINTER;
+            *out = nullptr;
+            if (iid != __uuidof(IUnknown) && iid != __uuidof(IDWriteFontFileEnumerator)) return E_NOINTERFACE;
+            *out = static_cast<IDWriteFontFileEnumerator*>(this); AddRef(); return S_OK;
+        }
+        ULONG STDMETHODCALLTYPE AddRef() override { return ++refs_; }
+        ULONG STDMETHODCALLTYPE Release() override { ULONG n = --refs_; if (!n) delete this; return n; }
+        HRESULT STDMETHODCALLTYPE MoveNext(BOOL* current) override {
+            if (!current) return E_POINTER;
+            current_ = !visited_; *current = current_; visited_ = true; return S_OK;
+        }
+        HRESULT STDMETHODCALLTYPE GetCurrentFontFile(IDWriteFontFile** file) override {
+            if (!file) return E_POINTER;
+            *file = current_ ? file_.get() : nullptr;
+            if (!*file) return E_FAIL;
+            (*file)->AddRef(); return S_OK;
+        }
+    };
+public:
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) override {
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        if (iid != __uuidof(IUnknown) && iid != __uuidof(IDWriteFontCollectionLoader)) return E_NOINTERFACE;
+        *out = static_cast<IDWriteFontCollectionLoader*>(this); return S_OK;
+    }
+    // 此对象是渲染器成员；先释放集合并注销，再销毁 loader。
+    ULONG STDMETHODCALLTYPE AddRef() override { return 1; }
+    ULONG STDMETHODCALLTYPE Release() override { return 1; }
+    HRESULT STDMETHODCALLTYPE CreateEnumeratorFromKey(IDWriteFactory* factory, const void* key,
+                                                       UINT32 bytes, IDWriteFontFileEnumerator** out) override {
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        if (!key || bytes < sizeof(wchar_t) || bytes % sizeof(wchar_t)
+            || static_cast<const wchar_t*>(key)[bytes / sizeof(wchar_t) - 1]) return E_INVALIDARG;
+        IDWriteFontFile* file = nullptr;
+        const HRESULT hr = factory->CreateFontFileReference(static_cast<const wchar_t*>(key), nullptr, &file);
+        if (FAILED(hr)) return hr;
+        *out = new Enumerator(dwrite_owned(file)); return S_OK;
+    }
+};
+
+class DirectWriteTextRenderer : public GdiTextRenderer {
+    // 每次 Draw 使用栈上 renderer；layout 不持有它，生命周期覆盖同步回调。
+    struct Renderer : IDWriteTextRenderer {
+        IDWriteBitmapRenderTarget* target;
+        IDWriteRenderingParams* params;
+        COLORREF color;
+        Renderer(IDWriteBitmapRenderTarget* t, IDWriteRenderingParams* p, COLORREF c)
+            : target(t), params(p), color(c) {}
+        HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) override {
+            if (!out) return E_POINTER;
+            *out = nullptr;
+            if (iid != __uuidof(IUnknown) && iid != __uuidof(IDWritePixelSnapping)
+                && iid != __uuidof(IDWriteTextRenderer)) return E_NOINTERFACE;
+            *out = static_cast<IDWriteTextRenderer*>(this); return S_OK;
+        }
+        ULONG STDMETHODCALLTYPE AddRef() override { return 1; }
+        ULONG STDMETHODCALLTYPE Release() override { return 1; }
+        HRESULT STDMETHODCALLTYPE IsPixelSnappingDisabled(void*, BOOL* disabled) override {
+            *disabled = FALSE; return S_OK;
+        }
+        HRESULT STDMETHODCALLTYPE GetCurrentTransform(void*, DWRITE_MATRIX* matrix) override {
+            return target->GetCurrentTransform(matrix);
+        }
+        HRESULT STDMETHODCALLTYPE GetPixelsPerDip(void*, FLOAT* value) override {
+            *value = 1; return S_OK;
+        }
+        HRESULT STDMETHODCALLTYPE DrawGlyphRun(void*, FLOAT x, FLOAT y, DWRITE_MEASURING_MODE mode,
+            const DWRITE_GLYPH_RUN* run, const DWRITE_GLYPH_RUN_DESCRIPTION*, IUnknown*) override {
+            return target->DrawGlyphRun(x, y, mode, run, params, color, nullptr);
+        }
+        HRESULT STDMETHODCALLTYPE DrawUnderline(void*, FLOAT, FLOAT, const DWRITE_UNDERLINE*, IUnknown*) override {
+            return E_NOTIMPL;
+        }
+        HRESULT STDMETHODCALLTYPE DrawStrikethrough(void*, FLOAT, FLOAT, const DWRITE_STRIKETHROUGH*, IUnknown*) override {
+            return E_NOTIMPL;
+        }
+        HRESULT STDMETHODCALLTYPE DrawInlineObject(void*, FLOAT, FLOAT, IDWriteInlineObject*, BOOL, BOOL, IUnknown*) override {
+            return E_NOTIMPL;
+        }
+    };
+    struct Format {
+        std::shared_ptr<IDWriteTextFormat> value;
+        float height = 0, baseline = 0;
+    };
+    struct Layout {
+        std::string text;
+        uint64_t format_key = 0;
+        std::shared_ptr<IDWriteTextLayout> value;
+    };
+    HMODULE module_ = nullptr;
+    std::shared_ptr<IDWriteFactory> factory_;
+    std::shared_ptr<IDWriteGdiInterop> interop_;
+    std::shared_ptr<IDWriteRenderingParams> params_;
+    std::shared_ptr<IDWriteFontFallback> fallback_;
+    std::shared_ptr<IDWriteBitmapRenderTarget> target_;
+    std::shared_ptr<IDWriteFontCollection> collection_;
+    DwriteFontLoader loader_;
+    bool loader_registered_ = false;
+    std::string path_;
+    std::wstring family_, mono_, locale_;
+    std::unordered_map<uint64_t, Format> formats_;
+    std::unordered_map<uint64_t, Layout> layouts_;
+    size_t layout_bytes_ = 0;
+    int target_w_ = 0, target_h_ = 0;
+
+    void set_fallback(IDWriteTextLayout* value) {
+        IDWriteTextLayout2* advanced = nullptr;
+        if (fallback_ && SUCCEEDED(value->QueryInterface(__uuidof(IDWriteTextLayout2), reinterpret_cast<void**>(&advanced)))) {
+            advanced->SetFontFallback(fallback_.get()); advanced->Release();
+        }
+    }
+
+    static uint64_t format_key(float size, int weight, bool mono) {
+        // 保存实际物理字号，125%/150% 下保留小数，不再取整到像素。
+        uint32_t bits = 0;
+        std::memcpy(&bits, &size, sizeof(bits));
+        return (uint64_t(bits) << 32) | uint32_t(clampi(weight < 0 ? 400 : weight, 100, 900))
+            | (mono ? 0x10000u : 0u);
+    }
+    Format format(float size, int weight, bool mono) {
+        if (!factory_ || !std::isfinite(size) || size <= 0) return {};
+        const uint64_t key = format_key(size, weight, mono);
+        auto found = formats_.find(key);
+        if (found != formats_.end()) return found->second;
+        IDWriteTextFormat* raw = nullptr;
+        // 等宽字体仍来自系统集合，私有正文集合不应替换 Consolas。
+        if (FAILED(factory_->CreateTextFormat((mono ? mono_ : family_).c_str(), mono ? nullptr : collection_.get(),
+            DWRITE_FONT_WEIGHT(clampi(weight < 0 ? 400 : weight, 100, 900)), DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL, size, locale_.c_str(), &raw))) return {};
+        Format result;
+        result.value = dwrite_owned(raw);
+        raw->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        IDWriteTextLayout* sample = nullptr;
+        if (FAILED(factory_->CreateTextLayout(L"Hg中文", 4, raw, 1000000, 1000000, &sample))) return {};
+        const auto owned_sample = dwrite_owned(sample);
+        set_fallback(sample);
+        DWRITE_LINE_METRICS line{};
+        UINT32 count = 0;
+        if (FAILED(sample->GetLineMetrics(&line, 1, &count)) || !count) return {};
+        result.height = line.height; result.baseline = line.baseline;
+        // 中英文共用稳定行盒和基线，实际字符串的回退字形不改变控件垂直对齐。
+        if (FAILED(raw->SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, line.height, line.baseline))) return {};
+        if (formats_.size() >= 128) formats_.erase(formats_.begin());
+        formats_[key] = result;
+        return result;
+    }
+    std::shared_ptr<IDWriteTextLayout> layout(const std::string& text, float size, int weight, bool mono) {
+        if (!factory_ || text.empty() || text.size() > size_t(0x7fffffff)) return {};
+        const uint64_t fk = format_key(size, weight, mono);
+        uint64_t key = 1469598103934665603ull ^ fk;
+        for (uint8_t ch : text) { key ^= ch; key *= 1099511628211ull; }
+        auto found = layouts_.find(key);
+        if (found != layouts_.end() && found->second.format_key == fk && found->second.text == text)
+            return found->second.value;
+        const Format fmt = format(size, weight, mono);
+        if (!fmt.value) return {};
+        const std::wstring wide = to_wide(text);
+        IDWriteTextLayout* raw = nullptr;
+        if (FAILED(factory_->CreateTextLayout(wide.data(), UINT32(wide.size()), fmt.value.get(),
+            1000000, 1000000, &raw))) return {};
+        auto value = dwrite_owned(raw);
+        set_fallback(raw);
+        DWRITE_TEXT_METRICS metrics{};
+        if (FAILED(raw->GetMetrics(&metrics))) return {};
+        // overhang 相对 layout 的边界计算，收紧到实测行盒，避免百万像素布局框
+        // 掩盖末尾字形的伸出量；NO_WRAP 保证这里只收紧边界，不改变折行。
+        raw->SetMaxWidth(std::max(1.f, metrics.widthIncludingTrailingWhitespace));
+        raw->SetMaxHeight(std::max(1.f, metrics.height));
+        if (text.size() <= 4096) {
+            // 限制缓存的条目数和 UTF-8 总量；编辑中的长文不会无限保留旧 layout。
+            while (!layouts_.empty() && (layouts_.size() >= 512 || layout_bytes_ + text.size() > 128 * 1024)) {
+                auto old = layouts_.begin(); layout_bytes_ -= old->second.text.size(); layouts_.erase(old);
+            }
+            found = layouts_.find(key);
+            if (found != layouts_.end()) { layout_bytes_ -= found->second.text.size(); layouts_.erase(found); }
+            layout_bytes_ += text.size();
+            layouts_.emplace(key, Layout{text, fk, value});
+        }
+        return value;
+    }
+    bool bitmap(int width, int height, DIBSECTION& dib) {
+        if (!target_) {
+            IDWriteBitmapRenderTarget* raw = nullptr;
+            if (FAILED(interop_->CreateBitmapRenderTarget(nullptr, width, height, &raw))) return false;
+            target_ = dwrite_owned(raw);
+            target_->SetPixelsPerDip(1);
+            target_w_ = width; target_h_ = height;
+        } else if (width > target_w_ || height > target_h_) {
+            width = std::max(width, target_w_); height = std::max(height, target_h_);
+            if (FAILED(target_->Resize(width, height))) return false;
+            target_w_ = width; target_h_ = height;
+        }
+        return GetObjectW(GetCurrentObject(target_->GetMemoryDC(), OBJ_BITMAP), sizeof(dib), &dib) == sizeof(dib)
+            && dib.dsBm.bmBits && dib.dsBm.bmBitsPixel == 32;
+    }
+    bool paint(Canvas& cv, const std::string& text, float x, float y, float size, int weight,
+               const Color& color, const Rect& clip, bool mono, float degrees = 0) {
+        if (text.empty() || color.a == 0) return true;
+        if (!cv.px || !interop_) return false;
+        auto value = layout(text, size, weight, mono);
+        if (!value) return false;
+        DWRITE_TEXT_METRICS metrics{};
+        DWRITE_OVERHANG_METRICS overhang{};
+        if (FAILED(value->GetMetrics(&metrics)) || FAILED(value->GetOverhangMetrics(&overhang))) return false;
+        const float radians = degrees * .0174532925199433f, cs = std::cos(radians), sn = std::sin(radians);
+        const float lx = -std::max(0.f, overhang.left) - 1, ly = -std::max(0.f, overhang.top) - 1;
+        const float rx = std::max(metrics.widthIncludingTrailingWhitespace, metrics.layoutWidth + overhang.right) + 1;
+        const float by = std::max(metrics.height, metrics.layoutHeight + overhang.bottom) + 1;
+        float left = std::numeric_limits<float>::max(), top = left, right = -left, bottom = -left;
+        for (int i = 0; i < 4; ++i) {
+            const float dx = (i & 1) ? rx : lx, dy = (i & 2) ? by : ly;
+            const float px = x + dx * cs - dy * sn, py = y + dx * sn + dy * cs;
+            left = std::min(left, px); right = std::max(right, px);
+            top = std::min(top, py); bottom = std::max(bottom, py);
+        }
+        Rect visible = Rect(left, top, right - left, bottom - top).intersect(Rect(0, 0, float(cv.w), float(cv.h)));
+        if (clip.w >= 0) visible = visible.intersect(clip);
+        if (cv.clipped) visible = visible.intersect(Rect(float(cv.clip_x0), float(cv.clip_y0),
+            float(cv.clip_x1 - cv.clip_x0), float(cv.clip_y1 - cv.clip_y0)));
+        if (visible.empty()) return true;
+        const int x0 = int(std::floor(visible.x)), y0 = int(std::floor(visible.y));
+        const int x1 = int(std::ceil(visible.right())), y1 = int(std::ceil(visible.bottom()));
+        DIBSECTION dib{};
+        if (!bitmap(std::min(4096, x1 - x0), std::min(512, y1 - y0), dib)) return false;
+        Renderer renderer(target_.get(), params_.get(), RGB(color.r, color.g, color.b));
+        // DirectWrite 在真实背景上应用系统 gamma、对比度和 ClearType 参数。
+        // 不从黑底白字提取灰度掩膜，避免深浅主题使用同一掩膜导致笔画失真。
+        GdiFlush();
+        auto row = [&](int index) {
+            // BitmapRenderTarget 保证 top-down；GetObject 返回的 biHeight 仍可能为正。
+            return static_cast<uint8_t*>(dib.dsBm.bmBits) + size_t(index) * dib.dsBm.bmWidthBytes;
+        };
+        for (int ty = y0; ty < y1; ty += target_h_) for (int tx = x0; tx < x1; tx += target_w_) {
+            const int rows = std::min(target_h_, y1 - ty), cols = std::min(target_w_, x1 - tx);
+            for (int j = 0; j < rows; ++j)
+                std::memcpy(row(j), cv.px + size_t(ty + j) * cv.stride + size_t(tx) * 4, size_t(cols) * 4);
+            const DWRITE_MATRIX transform{cs, sn, -sn, cs, x - tx, y - ty};
+            target_->SetCurrentTransform(&transform);
+            if (FAILED(value->Draw(nullptr, &renderer, 0, 0))) return false;
+            GdiFlush();
+            for (int j = 0; j < rows; ++j) {
+                uint8_t* dst = cv.px + size_t(ty + j) * cv.stride + size_t(tx) * 4;
+                const uint8_t* src = row(j);
+                if (color.a == 255) {
+                    std::memcpy(dst, src, size_t(cols) * 4);
+                    for (int i = 0; i < cols; ++i) dst[i * 4 + 3] = 255;
+                    continue;
+                }
+                for (int i = 0; i < cols; ++i, dst += 4, src += 4) {
+                    for (int ch = 0; ch < 3; ++ch)
+                        dst[ch] = uint8_t((unsigned(src[ch]) * color.a + unsigned(dst[ch]) * (255 - color.a) + 127) / 255);
+                    dst[3] = 255;
+                }
+            }
+        }
+        return true;
+    }
+public:
+    explicit DirectWriteTextRenderer(std::string path = {}) : path_(std::move(path)) {}
+    ~DirectWriteTextRenderer() override { release(); }
+    void init(float dpi, const std::string& family, const std::string& mono) override {
+        GdiTextRenderer::init(dpi, family, mono);
+        family_ = to_wide(family.empty() ? default_ui_font_family() : family);
+        mono_ = to_wide(mono.empty() ? "Consolas" : mono);
+        wchar_t locale[LOCALE_NAME_MAX_LENGTH]{};
+        locale_ = GetUserDefaultLocaleName(locale, LOCALE_NAME_MAX_LENGTH) ? locale : L"en-US";
+        module_ = LoadLibraryW(L"dwrite.dll");
+        if (!module_) return;
+        using Create = HRESULT (WINAPI*)(DWRITE_FACTORY_TYPE, REFIID, IUnknown**);
+        const auto create = reinterpret_cast<Create>(GetProcAddress(module_, "DWriteCreateFactory"));
+        IDWriteFactory* raw = nullptr;
+        if (!create || FAILED(create(DWRITE_FACTORY_TYPE_ISOLATED, __uuidof(IDWriteFactory),
+            reinterpret_cast<IUnknown**>(&raw)))) return;
+        factory_ = dwrite_owned(raw);
+        IDWriteGdiInterop* interop = nullptr;
+        IDWriteRenderingParams* params = nullptr;
+        if (FAILED(raw->GetGdiInterop(&interop))) { factory_.reset(); return; }
+        interop_ = dwrite_owned(interop);
+        if (FAILED(raw->CreateRenderingParams(&params))) { interop_.reset(); factory_.reset(); return; }
+        params_ = dwrite_owned(params);
+        IDWriteRenderingParams* natural = nullptr;
+        if (SUCCEEDED(raw->CreateCustomRenderingParams(params->GetGamma(), params->GetEnhancedContrast(),
+            params->GetClearTypeLevel(), params->GetPixelGeometry(), DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC, &natural)))
+            params_ = dwrite_owned(natural);
+        // DirectWrite 的通用 CJK 回退可能选到宋体；UI 正文应优先无衬线 UI 字体。
+        // 映射仍由系统 shaping/fallback 引擎处理，只在主字体缺字时介入。
+        IDWriteFactory2* factory2 = nullptr;
+        if (SUCCEEDED(raw->QueryInterface(__uuidof(IDWriteFactory2), reinterpret_cast<void**>(&factory2)))) {
+            const auto advanced = dwrite_owned(factory2);
+            IDWriteFontFallbackBuilder* builder_raw = nullptr;
+            if (SUCCEEDED(factory2->CreateFontFallbackBuilder(&builder_raw))) {
+                const auto builder = dwrite_owned(builder_raw);
+                const wchar_t* preferred = L"Microsoft YaHei UI";
+                if (locale_.compare(0, 2, L"ja") == 0) preferred = L"Yu Gothic UI";
+                else if (locale_.compare(0, 2, L"ko") == 0) preferred = L"Malgun Gothic";
+                else if (locale_.find(L"TW") != std::wstring::npos || locale_.find(L"HK") != std::wstring::npos
+                    || locale_.find(L"Hant") != std::wstring::npos) preferred = L"Microsoft JhengHei UI";
+                const wchar_t* families[] = {preferred, L"Microsoft YaHei UI", L"Microsoft JhengHei UI",
+                    L"Yu Gothic UI", L"Malgun Gothic"};
+                const DWRITE_UNICODE_RANGE ranges[] = {{0x2e80, 0x9fff}, {0xac00, 0xd7af},
+                    {0xf900, 0xfaff}, {0xff00, 0xffef}, {0x20000, 0x323af}};
+                IDWriteFontFallback* system_raw = nullptr;
+                HRESULT hr = builder->AddMapping(ranges, 5, families, 5);
+                if (SUCCEEDED(hr) && SUCCEEDED(factory2->GetSystemFontFallback(&system_raw))) {
+                    const auto system = dwrite_owned(system_raw);
+                    hr = builder->AddMappings(system_raw);
+                    IDWriteFontFallback* mapped = nullptr;
+                    if (SUCCEEDED(hr) && SUCCEEDED(builder->CreateFontFallback(&mapped))) fallback_ = dwrite_owned(mapped);
+                }
+            }
+        }
+        if (!path_.empty()) {
+            const std::wstring relative = to_wide(path_);
+            const DWORD length = GetFullPathNameW(relative.c_str(), 0, nullptr, nullptr);
+            std::wstring absolute(length, L'\0');
+            if (length && GetFullPathNameW(relative.c_str(), length, &absolute[0], nullptr)
+                && SUCCEEDED(raw->RegisterFontCollectionLoader(&loader_))) {
+                loader_registered_ = true;
+                IDWriteFontCollection* collection = nullptr;
+                if (SUCCEEDED(raw->CreateCustomFontCollection(&loader_, absolute.c_str(),
+                    UINT32(absolute.size() * sizeof(wchar_t)), &collection))) collection_ = dwrite_owned(collection);
+            }
+            // 文件解析/加载失败时保留原来的 GDI 私有字体行为。
+            if (!collection_) {
+                interop_.reset();
+                if (loader_registered_) factory_->UnregisterFontCollectionLoader(&loader_);
+                loader_registered_ = false; factory_.reset();
+            }
+        }
+    }
+    void release() override {
+        layouts_.clear(); formats_.clear(); layout_bytes_ = 0;
+        target_.reset(); target_w_ = target_h_ = 0;
+        collection_.reset();
+        if (loader_registered_ && factory_) factory_->UnregisterFontCollectionLoader(&loader_);
+        loader_registered_ = false;
+        fallback_.reset(); params_.reset(); interop_.reset(); factory_.reset();
+        if (module_) { FreeLibrary(module_); module_ = nullptr; }
+        GdiTextRenderer::release();
+    }
+    float measure(const std::string& text, float size, int weight) override {
+        return width(text, size, weight, false);
+    }
+    float measure_mono(const std::string& text, float size, int weight) override {
+        return width(text, size, weight, true);
+    }
+    float width(const std::string& text, float size, int weight, bool mono) {
+        auto value = layout(text, size, weight, mono);
+        DWRITE_TEXT_METRICS metrics{};
+        if (value && SUCCEEDED(value->GetMetrics(&metrics))) return metrics.widthIncludingTrailingWhitespace;
+        return mono ? GdiTextRenderer::measure_mono(text, size, weight) : GdiTextRenderer::measure(text, size, weight);
+    }
+    float ascent(float size, int weight) override {
+        const auto fmt = format(size, weight, false);
+        return fmt.value ? fmt.baseline : GdiTextRenderer::ascent(size, weight);
+    }
+    float ascent_mono(float size, int weight) override {
+        const auto fmt = format(size, weight, true);
+        return fmt.value ? fmt.baseline : GdiTextRenderer::ascent_mono(size, weight);
+    }
+    float line_height(float size, int weight) override {
+        const auto fmt = format(size, weight, false);
+        return fmt.value ? fmt.height : GdiTextRenderer::line_height(size, weight);
+    }
+    void caret_positions(const std::string& text, float size, int weight, std::vector<float>& out) override {
+        auto value = layout(text, size, weight, false);
+        if (!value) { GdiTextRenderer::caret_positions(text, size, weight, out); return; }
+        const auto wide = to_wide(text);
+        out.assign(1, 0.f);
+        for (size_t i = 0; i < wide.size(); ++i) {
+            if (wide[i] >= 0xd800 && wide[i] <= 0xdbff && i + 1 < wide.size()
+                && wide[i + 1] >= 0xdc00 && wide[i + 1] <= 0xdfff) ++i;
+            FLOAT x = 0, y = 0;
+            DWRITE_HIT_TEST_METRICS hit{};
+            if (FAILED(value->HitTestTextPosition(UINT32(i), TRUE, &x, &y, &hit))) {
+                GdiTextRenderer::caret_positions(text, size, weight, out); return;
+            }
+            out.push_back(x);
+        }
+    }
+    void draw(Canvas& cv, const std::string& text, float x, float y, float size, int weight,
+              const Color& color, const Rect& clip) override {
+        if (!paint(cv, text, x, y, size, weight, color, clip, false))
+            GdiTextRenderer::draw(cv, text, x, y, size, weight, color, clip);
+    }
+    void draw_mono(Canvas& cv, const std::string& text, float x, float y, float size, int weight,
+                   const Color& color, const Rect& clip) override {
+        if (!paint(cv, text, x, y, size, weight, color, clip, true))
+            GdiTextRenderer::draw_mono(cv, text, x, y, size, weight, color, clip);
+    }
+    void draw_rot(Canvas& cv, const std::string& text, float cx, float cy, float size, int weight,
+                  const Color& color, const Rect& clip, float degrees) override {
+        const float hw = measure(text, size, weight) * .5f, hh = line_height(size, weight) * .5f;
+        const float radians = degrees * .0174532925199433f, cs = std::cos(radians), sn = std::sin(radians);
+        if (!paint(cv, text, cx - hw * cs + hh * sn, cy - hw * sn - hh * cs, size, weight, color, clip, false, degrees))
+            GdiTextRenderer::draw_rot(cv, text, cx, cy, size, weight, color, clip, degrees);
+    }
 };
 #endif // AINO_PLATFORM_WINDOWS
 
@@ -11095,6 +11512,7 @@ struct Win32State {
     HWND hwnd = nullptr;
     HICON icon_big = nullptr, icon_small = nullptr;
     std::wstring icon_path;
+    std::wstring private_font_path;
     HDC mem_dc = nullptr;
     HBITMAP hbmp = nullptr;
     void* bits = nullptr;
@@ -11764,8 +12182,8 @@ inline void w32_create(Window* self, const WindowConfig& cfg) {
     // 家族名排版。注册失败不致命 —— 家族名解析不到时上面已经退回 font_family。
     if (!cfg.font_path.empty()) {
         const std::wstring wp = to_wide(cfg.font_path);
-        if (AddFontResourceExW(wp.c_str(), FR_PRIVATE, nullptr) > 0)
-            SendMessageW(HWND_BROADCAST, WM_FONTCHANGE, 0, 0);
+        // 私有注册只影响本进程，不广播 WM_FONTCHANGE，避免被其它进程的窗口阻塞。
+        if (AddFontResourceExW(wp.c_str(), FR_PRIVATE, nullptr) > 0) s->private_font_path = wp;
     }
 
     static bool class_registered = false;
@@ -11828,14 +12246,17 @@ inline void w32_create(Window* self, const WindowConfig& cfg) {
     HWND hwnd = CreateWindowExW(0, L"AinoWindowClass", wtitle.c_str(), style,
                                 px, py, win_w, win_h,
                                 nullptr, nullptr, GetModuleHandleW(nullptr), s);
-    if (!hwnd) { delete s; o->native = nullptr; return; }
+    if (!hwnd) {
+        if (!s->private_font_path.empty()) RemoveFontResourceExW(s->private_font_path.c_str(), FR_PRIVATE, nullptr);
+        delete s; o->native = nullptr; return;
+    }
 
     o->scale = float(win_dpi_of(hwnd)) / 96.0f;
 
     // 内嵌资源与显式 .ico 都按当前窗口 DPI 分别设置大小图标。
     win_update_icons(s, win_dpi_of(hwnd));
 
-    GdiTextRenderer* tr = new GdiTextRenderer();
+    DirectWriteTextRenderer* tr = new DirectWriteTextRenderer(cfg.font_path);
     tr->init(o->scale, o->theme.font_family, o->theme.font_family_mono);
     o->text = tr;
     o->ui.impl->text = tr;
@@ -11854,6 +12275,8 @@ inline void w32_destroy(Window* self) {
     Window::Impl* o = self->impl;
     Win32State* s = reinterpret_cast<Win32State*>(o->native);
     if (!s) return;
+    // 字体先脱离 DC，再销毁后备缓冲和私有注册；Impl 析构可再次安全 release。
+    if (o->text) o->text->release();
     if (s->mem_dc) {
         // 顺序有讲究：DeleteObject 对"仍被选进 DC 的位图"会失败，而 DC 又要
         // 在没有位图选着的时候删。所以：
@@ -11875,6 +12298,7 @@ inline void w32_destroy(Window* self) {
     if (s->hwnd && IsWindow(s->hwnd)) DestroyWindow(s->hwnd);
     if (s->icon_big) DestroyIcon(s->icon_big);
     if (s->icon_small) DestroyIcon(s->icon_small);
+    if (!s->private_font_path.empty()) RemoveFontResourceExW(s->private_font_path.c_str(), FR_PRIVATE, nullptr);
     delete s;
     o->native = nullptr;
 }

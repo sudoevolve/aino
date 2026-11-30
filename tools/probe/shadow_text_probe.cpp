@@ -35,11 +35,12 @@ static const float W = 720.0f, H = 520.0f;
 struct Harness {
     Ui ui;
     aino::detail::GdiTextRenderer tr;
+    aino::detail::DirectWriteTextRenderer dw;
     aino::Canvas cv;
     HDC dc = nullptr;
     HBITMAP bmp = nullptr;
 
-    Harness() {
+    explicit Harness(bool directwrite = false) {
         // 文字是交给 GDI 画的，而 GDI 画进的是 DIB section —— 不是我们的内存缓冲。
         // 所以无窗口探针也必须自己建一个 DIB + 内存 DC，否则 draw_text 会静默跳过
         // （GdiTextRenderer::draw 开头就是 `if (!dc) return;`，什么都不报）。
@@ -64,13 +65,15 @@ struct Harness {
         cv.platform_dc = dc;
 
         tr.init(1.0f, "", "");
+        if (directwrite) dw.init(1.0f, "", "");
         ui.begin_frame(W, H, 1.0f / 60.0f, 1.0f);
         ui.impl->canvas = &cv;
-        ui.impl->text = &tr;
+        ui.impl->text = directwrite ? static_cast<aino::TextRenderer*>(&dw) : &tr;
     }
     ~Harness() {
-        if (bmp) DeleteObject(bmp);
+        dw.release(); tr.release();
         if (dc)  DeleteDC(dc);
+        if (bmp) DeleteObject(bmp);
     }
 
     Color px(int x, int y) const {
@@ -326,11 +329,87 @@ static void test_measured_height() {
     }
 }
 
+// 发布时随现有 shadow_text 探针执行；日常只编译，不运行回归。
+static void test_directwrite() {
+    Harness h(true);
+    const std::string text = "Fgy 中文 Gallery 0123456789";
+    const Rect clip(20, 20, 300, 60);
+    for (float scale : {1.f, 1.25f, 1.5f, 2.f}) {
+        const float size = 13.f * scale;
+        const float a = h.dw.measure("Gallery", size, 400);
+        const float b = h.dw.measure("Gallery", size + .25f, 400);
+        check(b > a && std::fabs(b / a - (size + .25f) / size) < .002f,
+              "DirectWrite 保留小数字号及自然步进，不能静默退回整数 GDI");
+        h.ui.clear(Color(255, 255, 255));
+        h.dw.draw(h.cv, text, 20.25f, 20.5f, size, 400, Color(0, 0, 0), clip);
+        std::vector<uint8_t> opaque(h.cv.px, h.cv.px + h.cv.stride * h.cv.h);
+        h.ui.clear(Color(255, 255, 255));
+        h.dw.draw(h.cv, text, 20.25f, 20.5f, size, 400, Color(0, 0, 0, 128), clip);
+        int ink = 0, outside = 0, alpha_error = 0;
+        for (int y = 0; y < h.cv.h; ++y) for (int x = 0; x < h.cv.w; ++x) {
+            const size_t offset = size_t(y) * h.cv.stride + x * 4;
+            const bool inside = clip.contains({float(x), float(y)});
+            for (int ch = 0; ch < 3; ++ch) {
+                const int full = opaque[offset + ch], actual = h.cv.px[offset + ch];
+                const int expected = (full * 128 + 255 * 127 + 127) / 255;
+                if (full < 230) ++ink;
+                if (!inside && (full != 255 || actual != 255)) ++outside;
+                alpha_error = std::max(alpha_error, std::abs(expected - actual));
+            }
+        }
+        check(ink > 100, "不同 DPI 下中文和英文实际产生墨迹");
+        check(outside == 0, "不透明和半透明文字的实际像素不能越过布局边界");
+        check(alpha_error <= 1, "半透明文字按实际背景正确合成，与不透明参考逐像素一致");
+    }
+    h.ui.clear(Color(30, 30, 32));
+    h.cv.set_clip(70, 70, 190, 150);
+    h.dw.draw_rot(h.cv, "中文 Fgy", 130, 110, 24.5f, 600, Color(255, 255, 255, 180), Rect(0, 0, -1, -1), 23);
+    int rotated = 0, escaped = 0;
+    for (int y = 0; y < h.cv.h; ++y) for (int x = 0; x < h.cv.w; ++x) {
+        const auto pixel = h.px(x, y);
+        const bool changed = pixel.r != 30 || pixel.g != 30 || pixel.b != 32;
+        if (changed) ++rotated;
+        if (changed && (x < 70 || x >= 190 || y < 70 || y >= 150)) ++escaped;
+    }
+    check(rotated > 100 && escaped == 0, "深色背景旋转文字可见，并尊重 Canvas 裁剪区");
+    h.cv.clipped = false;
+    const float mono_i = h.dw.measure_mono("iiii", 19.5f, 400);
+    check(std::fabs(mono_i - h.dw.measure_mono("WWWW", 19.5f, 400)) < .01f,
+          "代码文字保持等宽");
+    std::vector<float> caret;
+    h.dw.caret_positions("A中😀Z", 19.5f, 400, caret);
+    check(caret.size() == 5 && std::fabs(caret.back() - h.dw.measure("A中😀Z", 19.5f, 400)) < .01f,
+          "UTF-16 代理对对应单个码点，光标末端与排版宽度一致");
+    h.dw.reconfigure(1.25f, "Segoe UI", "Consolas");
+    check(h.dw.measure(text, 16.25f, 400) > 0, "重新配置字体与 DPI 后缓存可重建");
+    wchar_t windows[MAX_PATH]{};
+    if (GetWindowsDirectoryW(windows, MAX_PATH)) {
+        const std::wstring path = std::wstring(windows) + L"\\Fonts\\segoeui.ttf";
+        if (GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            aino::detail::DirectWriteTextRenderer custom(aino::detail::from_wide(path));
+            custom.init(1, "Segoe UI", "Consolas");
+            const float a = custom.measure("Gallery", 19.5f, 400);
+            const float b = custom.measure("Gallery", 19.75f, 400);
+            check(a > 0 && b > a && std::fabs(b / a - 19.75f / 19.5f) < .002f,
+                  "私有字体集合使用 DirectWrite 小数排版");
+            custom.draw(h.cv, "Private 字体", 20, 100, 19.5f, 400, Color(240, 240, 240), Rect(0, 0, W, H));
+        }
+    }
+    aino::detail::DirectWriteTextRenderer missing("aino-missing-font-file.ttf");
+    missing.init(1, "Segoe UI", "Consolas");
+    aino::detail::GdiTextRenderer fallback;
+    fallback.init(1, "Segoe UI", "Consolas");
+    check(missing.measure(text, 19.5f, 400) == fallback.measure(text, 19.5f, 400),
+          "私有字体加载失败时保留原有 GDI 兼容路径");
+    fallback.release();
+}
+
 int main() {
     test_shadow();
     test_text_wrap();
     test_nav_item();
     test_measured_height();
+    test_directwrite();
     std::printf("\n通过 %d 项，失败 %d 项\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }

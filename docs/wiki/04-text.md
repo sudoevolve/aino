@@ -270,13 +270,21 @@ float h = ui.text_height(long_doc, 700.0f, aino::Style().wrap_text());
 
 | 平台 | 后端 | 默认字体与兜底 |
 |---|---|---|
-| Windows | GDI | 优先 Segoe UI Variable Text / Segoe UI，中文经系统字体链接兜底 |
+| Windows | DirectWrite 软件位图，GDI 兼容回退 | 优先 Segoe UI Variable Text / Segoe UI，CJK 缺字优先匹配语言对应的无衬线 UI 字体，再沿系统回退链查找 |
 | macOS | CoreText | 系统 UI 字体；等宽通道默认 Menlo |
 | Linux | FreeType + fontconfig，运行时加载 | 按 sans / monospace 匹配，缺字时沿 fontconfig 字体链查找；缺少动态库时回退 XFontSet |
 
 `Theme::font_family` 和 `font_family_mono` 可指定字体族。字重由后端匹配字体字面，
 不同平台的字体、抗锯齿与字形覆盖可能不同。Linux 中文需要已安装的 CJK 字体，
 不能假设所有系统都提供 Noto Sans CJK。
+
+Windows 的测量、光标位置与绘制共用 DirectWrite 排版，保留 DPI 缩放后的小数字号。
+文字在 CPU 位图上使用系统 gamma、对比度与 ClearType 参数栅格化，再合成到窗口后备缓冲，
+不创建 Direct2D/GPU 设备。半透明文字以实际背景上的渲染结果参与透明合成，
+旋转和裁剪沿用现有 API。排版缓存有条目数与文本字节预算，空闲时仍由事件循环阻塞等待。
+`WindowConfig::font_path` 在 DirectWrite 中创建窗口持有的私有字体集合；
+系统 DirectWrite 不可用或私有字体加载失败时使用 GDI。DirectWrite 通过系统 DLL 动态加载，
+普通示例不需要增加链接库或第三方依赖。
 
 ### 编码与平台限制
 
