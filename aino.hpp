@@ -3787,6 +3787,16 @@ void android_destroy(Window* self);
 #endif
 } // namespace detail
 
+// 诊断日志：部分 OEM 的 logcat 会过滤 INFO，诊断信息走 WARN。
+#if defined(AINO_PLATFORM_ANDROID)
+inline void android_diag(const char* fmt, ...) {
+    va_list args;
+    va_start(args, fmt);
+    __android_log_vprint(ANDROID_LOG_WARN, "aino-diag", fmt, args);
+    va_end(args);
+}
+#endif
+
 // =============================================================================
 //  8.4  主题与图标
 // =============================================================================
@@ -17515,14 +17525,6 @@ inline void android_trace(const char* fmt, ...) {
     va_end(args);
 }
 
-// 诊断用：部分 OEM 的 logcat 会过滤 INFO，诊断信息走 WARN。
-inline void android_diag(const char* fmt, ...) {
-    va_list args;
-    va_start(args, fmt);
-    __android_log_vprint(ANDROID_LOG_WARN, "aino-diag", fmt, args);
-    va_end(args);
-}
-
 inline uint64_t android_now_ms() {
     timespec ts{};
     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -18235,6 +18237,7 @@ inline void android_handle_key(AndroidState* s, AInputEvent* e, bool down) {
     s->owner->need_frame = true;
     s->owner->move_only = false;
     s->content_render_next = true;
+    s->owner->next_frame_at = std::chrono::steady_clock::now();
 }
 
 inline void android_touch_begin(AndroidState* s, float px, float py) {
@@ -18319,6 +18322,11 @@ inline int32_t android_handle_input(AndroidApp* app, AInputEvent* e) {
     auto* s = static_cast<AndroidState*>(app->userData);
     if (!s || !s->owner) return 0;
     const int32_t type = AInputEvent_getType(e);
+    {   static int n = 0;
+        if (n++ < 40) android_diag("input action type=%d act=0x%x", type,
+                     type == AINPUT_EVENT_TYPE_MOTION
+                        ? int(AMotionEvent_getAction(e)) : int(AKeyEvent_getAction(e)));
+    }
     if (type == AINPUT_EVENT_TYPE_MOTION) {
         // v1 只跟第一根手指：POINTER_DOWN 视为转滚动，POINTER_UP 只在抬起的是
         // 指针 0 时才当作抬手（Android 移除指针后其余指针的下标会前移，不追）。
@@ -18356,6 +18364,14 @@ inline int32_t android_handle_input(AndroidApp* app, AInputEvent* e) {
         s->owner->need_frame = true;
         s->owner->move_only = false;
         s->content_render_next = true;   // 源头标记：触摸是内容变化，全量重绘
+        // 输入事件立即出帧，不等 16ms 的帧率预算：否则快速点击时按下与抬起
+        // 会落在同一帧 —— 抬起边沿与按下边沿一起被消费，控件认领不到按下，
+        // 点击就丢了（表现：有按下态、点击不生效、松手后按下态不结束）。
+        // 设到"已经过去"：run() 循环里的 now 取自**事件处理之前**，若把
+        // next_frame_at 设成当前时刻，本轮的 now >= next_frame_at 恒为假 ——
+        // 按下与抬起都会被推迟一帧（16ms），快速点击时两者落在同一帧，
+        // 控件就认领不到按下，点击丢失。
+        s->owner->next_frame_at = std::chrono::steady_clock::now() - std::chrono::milliseconds(1);
         return 1;
     }
     if (type == AINPUT_EVENT_TYPE_KEY) {
@@ -18480,10 +18496,13 @@ inline int android_input_cb(int fd, int events, void* data) {
 // timeout_ms = 0 不等待；<0 阻塞到有事件。
 inline void android_pump(AndroidApp* app, int timeout_ms) {
     if (!app || !app->looper) return;
-    // 输入队列挂在 looper 上时会唤醒；这里主动轮询一次队列以确保不漏
+    // 主动取一次输入队列：不依赖 looper 的唤醒时机（NativeActivity 的输入队列
+    // 在部分 ROM 上唤醒不可靠，曾表现为"点了没反应、之后再也不响应"）。
     android_process_input(app);
     if (timeout_ms == 0) return;
-    ALooper_pollOnce(timeout_ms, nullptr, nullptr, nullptr);
+    // 超时上限 16ms：即使唤醒机制失灵，输入也最多延迟一帧，不会饿死。
+    const int wait = timeout_ms < 0 ? 16 : std::min(timeout_ms, 16);
+    ALooper_pollOnce(wait, nullptr, nullptr, nullptr);
 }
 
 inline void android_create(Window* self, const WindowConfig& cfg) {
@@ -18635,6 +18654,10 @@ bool Window::poll() {
         }
     }
     detail::android_pump(s->app, 0);   // 非阻塞：处理就绪的生命周期命令与输入
+    // pump 里处理了触摸/按键 —— 它们会置 content_render_next（源头标记）。
+    // 必须在 pump **之后**再看一次：上面的 content 是在 pump 之前算的，
+    // 漏掉就会排不出这一帧，按下/抬起的边沿滞留到下一帧才消费。
+    if (s->content_render_next) content = true;
     // 键盘高度收敛的自排帧：排帧但不算内容（走平移快速路径）
     if (s->ime_anim_pending) o->need_frame = true;
     if (content || s->inset_pending) o->need_frame = true;
@@ -18688,7 +18711,7 @@ void Window::render() {
     ANativeWindow_Buffer buffer;
     if (ANativeWindow_lock(s->surface, &buffer, nullptr) != 0 || !buffer.bits) {
         static int lock_fails = 0;
-        if (lock_fails++ < 3) detail::android_diag("ANativeWindow_lock FAILED (第 %d 次)", lock_fails);
+        if (lock_fails++ < 3) aino::android_diag("ANativeWindow_lock FAILED (第 %d 次)", lock_fails);
         o->need_frame = true;   // BufferQueue 偶发拒锁，下一帧重试
         return;
     }
