@@ -7124,8 +7124,6 @@ bool Ui::input(std::string* value, const Rect& box, const Style& st) {
         int n_cp = utf8_count(*value);
         if (impl->caret > n_cp) impl->caret = n_cp;
         if (impl->caret < 0) impl->caret = 0;
-        impl->caret = utf8_snap_grapheme(*value, impl->caret);
-        if (impl->sel_anchor >= 0) impl->sel_anchor = utf8_snap_grapheme(*value, impl->sel_anchor);
 
         // ---- 撤销 / 重做 ----
         // Ctrl+Z 撤销，Ctrl+Shift+Z / Ctrl+Y 重做。和输入合并成一步的规则在
@@ -7305,10 +7303,11 @@ bool Ui::input(std::string* value, const Rect& box, const Style& st) {
         // 有实际文本改动才进撤销栈（光标移动、选区变化不算）
         if (changed && !undone && *value != before_text)
             detail::edit_snapshot(impl, id, before_text, caret0, anchor0, edit_kind);
+        if (changed || kin.key_hit(KEY_LEFT) || kin.key_hit(KEY_RIGHT)) {
+            impl->caret = utf8_snap_grapheme(*value, impl->caret);
+            if (impl->sel_anchor >= 0) impl->sel_anchor = utf8_snap_grapheme(*value, impl->sel_anchor);
+        }
     }
-
-    impl->caret = utf8_snap_grapheme(*value, impl->caret);
-    if (impl->sel_anchor >= 0) impl->sel_anchor = utf8_snap_grapheme(*value, impl->sel_anchor);
 
     // ---------------- 绘制 ----------------
     const float t_hover = detail::animate_value(impl, id * 31u + 1u, (in.hovered && !focused) ? 1.0f : 0.0f, 18.0f);
@@ -8286,10 +8285,6 @@ bool Ui::textarea(std::string* value, const Rect& box, const Style& st) {
     const float need_h   = lh * float(lines.size());
     const float max_off  = std::max(0.0f, need_h - view_h);
     int   n_cp     = cp_base.back() + cps_n.back();
-    if (focused) {
-        impl->caret = utf8_snap_grapheme(*value, detail::clampi(impl->caret, 0, n_cp));
-        if (impl->sel_anchor >= 0) impl->sel_anchor = utf8_snap_grapheme(*value, impl->sel_anchor);
-    }
 
     if (max_off > 0.0f && in.hovered && std::fabs(impl->input.wheel) > 0.001f) {
         tscroll = detail::clampf(tscroll - impl->input.wheel * 40.0f, 0.0f, max_off);
@@ -8308,7 +8303,7 @@ bool Ui::textarea(std::string* value, const Rect& box, const Style& st) {
             if (ln > int(lines.size()) - 1) ln = int(lines.size()) - 1;
             const int col = detail::caret_from_x(*this, lines[size_t(ln)],
                                                  impl->input.mouse.x - (box.x + padx), fs, 400);
-            return to_caret(ln, col);
+            return utf8_snap_grapheme(*value, to_caret(ln, col));
         };
         if (impl->input.pressed[0] && in.hovered) {
             impl->caret = caret_at_mouse();
@@ -8319,8 +8314,8 @@ bool Ui::textarea(std::string* value, const Rect& box, const Style& st) {
                 const std::vector<uint32_t> cps = utf8_codepoints(*value);
                 int a = 0, b = 0;
                 detail::word_span(cps, impl->caret, &a, &b);
-                impl->sel_anchor = a;
-                impl->caret = b;
+                impl->sel_anchor = utf8_snap_grapheme(*value, a);
+                impl->caret = utf8_snap_grapheme(*value, b, true);
             } else if (!impl->input.shift()) {
                 impl->sel_anchor = -1;
             }
@@ -8515,8 +8510,11 @@ bool Ui::textarea(std::string* value, const Rect& box, const Style& st) {
 
         // 编辑完重新分行，否则下面的绘制还在用旧的 lines。
         // 行首偏移表也要一起重建 —— 光标定位、选区、视口跟随都读它。
-        impl->caret = utf8_snap_grapheme(*value, impl->caret);
-        if (impl->sel_anchor >= 0) impl->sel_anchor = utf8_snap_grapheme(*value, impl->sel_anchor);
+        if (changed || kin.key_hit(KEY_LEFT) || kin.key_hit(KEY_RIGHT)
+            || kin.key_hit(KEY_UP) || kin.key_hit(KEY_DOWN)) {
+            impl->caret = utf8_snap_grapheme(*value, impl->caret);
+            if (impl->sel_anchor >= 0) impl->sel_anchor = utf8_snap_grapheme(*value, impl->sel_anchor);
+        }
         if (changed) rebuild_lines();
     }
 
