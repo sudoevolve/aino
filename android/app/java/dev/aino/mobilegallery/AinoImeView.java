@@ -58,10 +58,13 @@ public class AinoImeView extends View {
      *  一旦聚焦，系统会在窗口获得焦点时自动弹键盘（打开应用即弹）。
      *  焦点改由 showIme() 在用户点输入框时再抢。 */
     public static void attach(final Activity activity) {
-        if (instance != null) return;
-        activity.getWindow().getDecorView().post(new Runnable() {
+        activity.runOnUiThread(new Runnable() {
             @Override public void run() {
-                if (instance != null) return;
+                if (activity.isFinishing() || activity.isDestroyed()) return;
+                if (instance != null) {
+                    if (instance.getContext() == activity) return;
+                    release(instance);
+                }
                 AinoImeView view = new AinoImeView(activity);
                 ViewGroup decor = (ViewGroup) activity.getWindow().getDecorView();
                 // 窗口获得焦点时不自动弹键盘（双保险）
@@ -76,22 +79,25 @@ public class AinoImeView extends View {
                         new WindowInsetsAnimation.Callback(
                             WindowInsetsAnimation.Callback.DISPATCH_MODE_STOP) {
                             @Override public void onPrepare(WindowInsetsAnimation animation) {
-                                imeAnimating = true;
+                                if (instance == view) imeAnimating = true;
                             }
                             @Override public WindowInsets onProgress(WindowInsets insets,
                                     List<WindowInsetsAnimation> animations) {
-                                imeInsets(insets.getInsets(WindowInsets.Type.ime()).bottom);
+                                if (instance == view)
+                                    imeInsets(insets.getInsets(WindowInsets.Type.ime()).bottom);
                                 return insets;
                             }
                             @Override public void onEnd(WindowInsetsAnimation animation) {
+                                if (instance != view) return;
                                 imeAnimating = false;
-                                imeInsets(view.getRootWindowInsets()
-                                    .getInsets(WindowInsets.Type.ime()).bottom);
+                                WindowInsets insets = view.getRootWindowInsets();
+                                if (insets != null)
+                                    imeInsets(insets.getInsets(WindowInsets.Type.ime()).bottom);
                             }
                         });
                 }
                 view.setOnApplyWindowInsetsListener((v, insets) -> {
-                    if (!imeAnimating) {
+                    if (instance == view && !imeAnimating) {
                         imeInsets(android.os.Build.VERSION.SDK_INT >= 30
                             ? insets.getInsets(WindowInsets.Type.ime()).bottom
                             : 0);
@@ -106,9 +112,10 @@ public class AinoImeView extends View {
 
     public static void showIme(Activity activity) {
         final AinoImeView view = instance;
-        if (view == null) return;
+        if (view == null || view.getContext() != activity) return;
         // C++ 从胶水线程调这里；View/IMM 操作必须 post 到主线程
         view.post(() -> {
+            if (instance != view || activity.isFinishing() || activity.isDestroyed()) return;
             // 此时才聚焦：IMM 只 serve 焦点 View，弹键盘前必须先抢到焦点
             view.requestFocus();
             InputMethodManager imm = (InputMethodManager)
@@ -119,13 +126,42 @@ public class AinoImeView extends View {
 
     public static void hideIme(Activity activity) {
         final AinoImeView view = instance;
-        if (view == null) return;
+        if (view == null || view.getContext() != activity) return;
         view.post(() -> {
+            if (instance != view) return;
             view.clearFocus();
             InputMethodManager imm = (InputMethodManager)
                 activity.getSystemService(Context.INPUT_METHOD_SERVICE);
             if (imm != null) imm.hideSoftInputFromWindow(view.getWindowToken(), 0);
         });
+    }
+
+    /** 释放本 Activity 的编辑桥；旧视图的回调不能继续向新窗口提交内容。 */
+    public static void detach(Activity activity) {
+        final AinoImeView view = instance;
+        if (view != null && view.getContext() == activity)
+            view.post(() -> {
+                if (instance == view) release(view);
+            });
+    }
+
+    private static void release(AinoImeView view) {
+        instance = null;
+        imeAnimating = false;
+        view.clearFocus();
+        InputMethodManager imm = (InputMethodManager)
+            view.getContext().getSystemService(Context.INPUT_METHOD_SERVICE);
+        if (imm != null) imm.hideSoftInputFromWindow(view.getWindowToken(), 0);
+        if (view.getParent() instanceof ViewGroup)
+            ((ViewGroup) view.getParent()).removeView(view);
+    }
+
+    @Override protected void onDetachedFromWindow() {
+        if (instance == this) {
+            instance = null;
+            imeAnimating = false;
+        }
+        super.onDetachedFromWindow();
     }
 
     @Override public boolean onCheckIsTextEditor() { return true; }
@@ -136,7 +172,7 @@ public class AinoImeView extends View {
         return new ImeConnection(this, false);
     }
 
-    /** IME 的提交文字回传 C++（aino.hpp 里 Java_dev_aino_mobilegallery_AinoImeView_imeCommitText）。 */
+    /** IME 的提交文字回传 C++，由 RegisterNatives 绑定。 */
     public static native void imeCommitText(String text);
 
     /** 退格 / 回车等作为按键注入（对应 AKEYCODE_DEL / AKEYCODE_ENTER）。 */
@@ -148,9 +184,20 @@ public class AinoImeView extends View {
     /** 不带按键翻译的 InputConnection：文本与按键直接转发，组字串吞掉
      *  （P1 不画组字预览，只取 IME 的最终提交结果）。 */
     private static final class ImeConnection extends BaseInputConnection {
-        ImeConnection(View view, boolean fullEditor) { super(view, fullEditor); }
+        private final AinoImeView owner;
+
+        ImeConnection(AinoImeView view, boolean fullEditor) {
+            super(view, fullEditor);
+            owner = view;
+        }
+
+        private boolean active() {
+            Activity activity = (Activity) owner.getContext();
+            return instance == owner && !activity.isFinishing() && !activity.isDestroyed();
+        }
 
         @Override public boolean commitText(CharSequence text, int newCursorPosition) {
+            if (!active()) return false;
             imeCommitText(text.toString());
             return true;
         }
@@ -164,11 +211,13 @@ public class AinoImeView extends View {
         }
 
         @Override public boolean deleteSurroundingText(int beforeLength, int afterLength) {
+            if (!active()) return false;
             imeKey(KeyEvent.KEYCODE_DEL);
             return true;
         }
 
         @Override public boolean performEditorAction(int actionCode) {
+            if (!active()) return false;
             imeKey(KeyEvent.KEYCODE_ENTER);
             return true;
         }
