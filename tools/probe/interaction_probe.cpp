@@ -345,7 +345,7 @@ static void test_textarea() {
     d.key(aino::KEY_BACKSPACE, draw);
     check(v == "ab", "再退格把换行删掉（行合并）", "v=" + v);
     d.type("\t", draw);
-    check(v == "ab\t", "多行输入保留 Tab，单行过滤不影响缩进");
+    check(v == "ab", "延迟到达的 Tab 文本不插入缩进；Tab 用于焦点遍历");
 }
 
 // ---------------------------------------------------------------- 5. 复选框

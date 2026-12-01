@@ -64,7 +64,7 @@ static void overlay_input_checks() {
             in.mouse.x == input.mouse.x && in.mouse.y == input.mouse.y;
         for (int i = 0; i < 3; ++i)
             masked_ok = masked_ok && !in.down[i] && !in.pressed[i] && !in.released[i];
-        check(in.key_pressed[KEY_ENTER] == input.key_pressed[KEY_ENTER] &&
+        check(in.key_pressed[KEY_LEFT] == input.key_pressed[KEY_LEFT] &&
               in.text_input == input.text_input, "pointer filtering preserves keyboard input");
     };
     auto draw = [&] {
@@ -90,7 +90,7 @@ static void overlay_input_checks() {
     for (int i = 0; i < 3; ++i) input.down[i] = input.pressed[i] = true;
     input.wheel = 2; input.double_click = true; input.click_count = 2;
     input.mouse_delta = {3, 4}; input.dragging = true;
-    input.key_pressed[KEY_ENTER] = true; input.text_input = "a";
+    input.key_pressed[KEY_LEFT] = true; input.text_input = "a";
     expect_blocked = true; draw();
     check(masked_ok && inner_press && raw_press,
           "custom background input is masked while the popup and raw_input retain the press");
@@ -98,6 +98,9 @@ static void overlay_input_checks() {
     input.dragging = false; draw();
     check(masked_ok && inner_clicks == 1 && background_clicks == 0,
           "popup button receives release without leaking to native or custom background controls");
+    input.key_pressed[KEY_ENTER] = true; draw();
+    check(inner_clicks == 2 && background_clicks == 0,
+          "focused popup button receives keyboard activation without leaking to background controls");
     const int before = callbacks;
     input.mouse = {10, 10}; input.down[0] = true; input.pressed[0] = true;
     draw();

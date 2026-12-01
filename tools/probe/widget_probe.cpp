@@ -119,7 +119,9 @@ struct Driver {
 
     void move(float x, float y, const std::function<void()>& draw) {
         ui.begin_frame(float(w), float(h), 1.0f / 60.0f, 1.0f);
+        const auto previous = ui.impl->input.mouse;
         ui.impl->input.mouse = aino::Vec2(x, y);
+        ui.impl->input.mouse_delta = aino::Vec2(x - previous.x, y - previous.y);
         draw();
         ui.end_frame();
     }
