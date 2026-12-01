@@ -1,4 +1,4 @@
-package dev.aino.mobilegallery;
+package dev.aino.bridge;
 
 import android.app.Activity;
 import android.content.Context;
@@ -16,11 +16,10 @@ import android.view.inputmethod.InputMethodManager;
 import java.util.List;
 
 /**
- * aino 的软键盘桥 —— **模板文件**。
+ * aino 的软键盘桥，与应用的 application_id 无关。
  *
- * 用法：把本文件复制到你自己的包里（例如 com.example.myapp/AinoImeView.java），
- * 改掉第一行的 package 声明，然后在 C++ 侧配置
- * `cfg.ime_java_class = "com.example.myapp.AinoImeView"`。
+ * 默认配置为 `cfg.ime_java_class = "dev.aino.bridge.AinoImeView"`。
+ * 新项目无需修改本文件；嵌入已有工程时也可自定义包名并同步配置类名。
  * aino 通过 RegisterNatives 动态绑定下面三个 native 方法，因此**类名与包名
  * 都不写死在库里**。不配置这个类时应用照常运行，只是没有软键盘
  * （硬件键盘仍可打字）。

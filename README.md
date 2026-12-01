@@ -162,13 +162,26 @@ NDK 的 `native_app_glue.c`），文字 = 系统的 `AFontMatcher` 选字 + Free
 （含中文拼音组字提交），键盘弹出时 UI 视口随 insets 收缩并平滑上移聚焦输入框；
 转屏由 manifest 拦截 configChanges（Ui 状态原地保留），空闲 0% CPU。
 
-接入要求：**aino.hpp + NDK + FreeType（构建期下载）+ 可选的 Java 桥模板**。
-Java 桥的类名由 `WindowConfig::ime_java_class` 指定，包名任意；不配置则应用照常
-运行（只是没有软键盘，硬件键盘仍可打字）。
+用 `aino.hpp` 和 `android/` 可生成独立应用，键盘桥和构建配置已准备好：
+
+```sh
+python android/create_project.py ../MyApp --package com.example.myapp --name "我的应用"
+cd ../MyApp
+python android/build_apk.py --doctor
+python android/build_apk.py --launch
+```
+
+编辑生成的 `main.cpp` 写应用，名称、包名、版本和源码列表集中在 `android/project.json`。
+本机需要 Python 3.10+、JDK 17+、Android SDK / NDK 26+ 和 CMake；FreeType 首次构建
+自动下载并静态链接。Java 键盘桥使用固定内部包名，无需随应用 ID 修改。
+
+<img src="screenshots/android_starter_desktop.png" alt="独立 Android 项目初始界面的桌面预览" width="240">
 
 本期边界：无剪贴板/图像解码/颜色 emoji/惯性滚动。接入步骤见
 [Android 接入](docs/wiki/16-android.md)，方案与取舍见
 [Android 适配分析](docs/design/16-android-port.md)。
+
+在 aino 仓库根目录构建原移动画廊：
 
 ```sh
 # 真机构建（需要 Android SDK + NDK 26+；无 Gradle，脚本自动 aapt2/签名）

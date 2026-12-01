@@ -1,6 +1,6 @@
 # 16 Android 接入
 
-aino 在 Android 上走 **NativeActivity**：库自己创建窗口、直接把 CPU 像素写进
+aino 在 Android 上走 **NativeActivity**：接收系统提供的窗口，直接把 CPU 像素写进
 `ANativeWindow` 缓冲，不经过 OpenGL/EGL。这条路线的取舍与接入要求如下。
 
 ---
@@ -10,9 +10,9 @@ aino 在 Android 上走 **NativeActivity**：库自己创建窗口、直接把 C
 | 项目 | 说明 |
 | --- | --- |
 | `aino.hpp` | 唯一的库文件。Android 后端在头文件内（`AINO_PLATFORM_ANDROID`），**不需要**编译 NDK 的 `native_app_glue.c` |
-| Android NDK | 26 及以上；工具链按常规 NDK 项目配置 |
+| 本机工具链 | Python 3.10+、JDK 17+、Android SDK Platform 35 / Build-Tools、NDK 26+、CMake；可通过 Android Studio 的 SDK Manager 安装 Android 组件 |
 | FreeType | **唯一的构建期依赖**：Android 没有公开的字形光栅化 API，文字需要自己光栅化。`android/CMakeLists.txt` 在配置期下载官方 2.13.3 源码包并校验 SHA256；不入仓库 |
-| 一个 Java 类 | **可选**。想要软键盘才需要，见 §四。不需要时应用照常运行（硬件键盘仍可打字） |
+| Java 键盘桥 | 新项目默认携带并配置，无需自行编写或修改包名；不需要软键盘时可移除，见 §四 |
 
 其余部分（`android_app` 事件桥、生命周期、触摸映射）都在 `aino.hpp` 内。
 
@@ -20,19 +20,63 @@ aino 在 Android 上走 **NativeActivity**：库自己创建窗口、直接把 C
 
 ```
 android/
-├── CMakeLists.txt              NDK 工程：编译示例 + 裁剪版 FreeType
-├── build_apk.py                打包脚本（cmake + aapt2 + ecj/d8 + zipalign + apksigner）
+├── create_project.py           初始化独立应用；无需 SDK
+├── project.json                应用名称、包名、版本、源码列表
+├── CMakeLists.txt              NDK 工程：编译应用 + 裁剪版 FreeType
+├── build_apk.py                环境检查、构建、签名、安装和启动
+├── templates/main.cpp          初始应用：输入框、按钮和外观切换
 ├── app/
 │   ├── AndroidManifest.xml     NativeActivity 声明
 │   ├── ftmodule_android.h      FreeType 模块注册表（裁剪版）
 │   ├── ftoptions_android.h     FreeType 选项（关掉外部压缩库）
-│   └── java/.../AinoImeView.java   软键盘桥的**模板**，复制进你自己的包
+│   └── java/dev/aino/bridge/AinoImeView.java   固定内部包名，不随应用 ID 改动
 examples/mobile_gallery.cpp     移动端示例：桌面 main() 预览 + android_main 双入口
 ```
 
 ---
 
-## 二、最小应用
+## 二、创建自己的项目
+
+从 aino 仓库根目录执行，也可只保留 `aino.hpp` 和完整的 `android/` 目录后执行：
+
+```sh
+python android/create_project.py ../MyApp --package com.example.myapp --name "我的应用"
+cd ../MyApp
+python android/build_apk.py --doctor
+python android/build_apk.py --launch
+```
+
+第一条命令不需要 SDK，且拒绝覆盖已有目录。生成的项目包含自己的 `aino.hpp`、
+`main.cpp`、`android/`、README 与 `.gitignore`，不依赖画廊或原仓库路径。
+编辑 `main.cpp` 即可写应用。只编译时不加 `--launch`；安装启动需要开启 USB 调试并连接设备。
+
+`--doctor` 只检查配置和本机工具链，不下载依赖或编译。
+脚本会发现常见的 Windows、macOS、Linux SDK 路径和 Android Studio 自带的 JDK；
+自定义位置用 `ANDROID_HOME`、`JAVA_HOME`，指定 NDK 时用 `ANDROID_NDK_HOME`。
+缺少组件时会给出安装提示。
+
+`android/project.json` 是应用信息的入口：
+
+```json
+{
+  "name": "我的应用",
+  "application_id": "com.example.myapp",
+  "version_name": "1.0.0",
+  "version_code": 1,
+  "sources": ["main.cpp"],
+  "apk_name": "myapp"
+}
+```
+
+`name` 是启动器中的应用名；`sources` 相对于项目根目录，可增加自己的 `.cpp`。
+修改应用 ID 后，Manifest 和安装启动命令会同步更新，Java 桥保持不变。
+最终 APK 为 `android/build/myapp.apk`，使用本机调试签名。
+图标位于 `android/app/res/`；权限等高级配置写在 Manifest 模板中。
+项目移动到新位置后，可加 `--clean` 清除旧的构建缓存。
+
+### 底层应用入口
+
+生成的 `main.cpp` 已包含以下入口和软键盘配置，无需从头搭建：
 
 ```cpp
 #define AINO_IMPLEMENTATION
@@ -41,7 +85,7 @@ examples/mobile_gallery.cpp     移动端示例：桌面 main() 预览 + android
 static void body(aino::detail::AndroidApp* app) {
     aino::WindowConfig cfg;
     cfg.native_surface = app->window;      // 窗口由系统给
-    cfg.ime_java_class = "com.example.myapp.AinoImeView";   // 可选：软键盘桥
+    cfg.ime_java_class = "dev.aino.bridge.AinoImeView";
     aino::Window win(cfg);
     if (!win.ok()) return;
     win.run([](aino::Ui& ui) {
@@ -96,11 +140,11 @@ Android 11+ 只有**能提供 `InputConnection` 的 View** 才允许弹软键盘
 而 `InputConnection` 只能由 Java 实现 —— 这一处无法绕开，是 Android 侧的
 硬性边界。
 
-做法：把 `android/app/java/.../AinoImeView.java` 复制进你自己的包，
-改掉 `package` 声明，然后配置类名：
+新项目已携带 `android/app/java/dev/aino/bridge/AinoImeView.java`，其内部包名与
+应用 ID 无关，`main.cpp` 默认配置：
 
 ```cpp
-cfg.ime_java_class = "com.example.myapp.AinoImeView";
+cfg.ime_java_class = "dev.aino.bridge.AinoImeView";
 ```
 
 这个类会往窗口里挂一个 1×1 的可聚焦 View，由它 serve `InputConnection`：
@@ -112,6 +156,7 @@ JNI 从 UTF-16 转换为标准 UTF-8 后提交给应用，补充平面的汉字�
 颜色 emoji 的绘制仍属于下方的已知限制。窗口结束时会释放编辑视图，旧 InputConnection 不再提交内容。
 
 不配置 `ime_java_class` 时：应用照常运行，只是没有软键盘。
+嵌入已有 Android 工程时，也可自行选择 Java 包名，再同步配置该字段。
 
 键盘弹出时，库按 `WindowInsets` 的 ime 高度收缩视口，并把被键盘遮住的
 聚焦输入框呈现到键盘上沿（没被遮住就不动）。insets 由
@@ -142,20 +187,25 @@ JNI 从 UTF-16 转换为标准 UTF-8 后提交给应用，补充平面的汉字�
 python3 android/build_apk.py            # 只构建
 python3 android/build_apk.py --install  # 构建并 adb install -r
 python3 android/build_apk.py --launch   # 构建、安装并启动
+python3 android/build_apk.py --abi x86_64 --launch  # x86_64 模拟器
 ```
 
-脚本不依赖 Gradle：cmake（NDK 工具链）→ aapt2 链资源 → ecj 编译 Java →
+脚本不依赖 Gradle：cmake（NDK 工具链）→ aapt2 链资源 → javac 编译 Java →
 d8 出 dex → zipalign → apksigner（调试签名用 `~/.android/debug.keystore`，
 没有则自动生成）。
 
 GitHub Actions 的 `Android / arm64 APK` 任务使用 NDK 26 构建 APK，并将产物上传为
-`aino-android-arm64`；该任务验证编译和打包，不替代设备上的生命周期与输入验证。
+`aino-android-arm64`，另构建独立的初始应用并上传 `aino-android-starter`；
+该任务验证编译和打包，不替代设备上的生命周期与输入验证。
 
 离线环境可指定已解压的 FreeType 源码：
 
 ```sh
 cmake -DAINO_FREETYPE_DIR=/path/to/freetype-2.13.3 ...
 ```
+
+使用打包脚本时，设置同名环境变量 `AINO_FREETYPE_DIR` 即可；换下载源可设置
+`AINO_FREETYPE_URL`，源码包仍按固定 SHA256 校验。
 
 桌面预览同一个示例：`cmake --build build --target aino_mobile_gallery`，
 开一个手机比例的窗口调样式，不必每次都装到设备上。

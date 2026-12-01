@@ -433,8 +433,8 @@ static void android_gallery_body(struct aino::detail::AndroidApp* app) {
     cfg.native_surface = app->window;
     cfg.title = "aino gallery";
     cfg.render_scale = 0.0f;   // 跟满窗口物理分辨率（转屏/分屏自动重分配）
-    // 软键盘桥的 Java 类（本示例把它放在自己的包里；换应用时改成你的包名）
-    cfg.ime_java_class = "dev.aino.mobilegallery.AinoImeView";
+    // 内部键盘桥的包名独立于应用 ID，新应用可沿用。
+    cfg.ime_java_class = "dev.aino.bridge.AinoImeView";
     run_gallery(cfg);
 }
 AINO_ANDROID_MAIN(android_gallery_body)

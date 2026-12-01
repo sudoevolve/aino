@@ -51,8 +51,17 @@ jobs:
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/26.3.11579264" >> "$GITHUB_ENV"
       - name: Build Android APK
         run: python3 android/build_apk.py
+      - name: Create and build a standalone application
+        run: |
+          python3 android/create_project.py "$RUNNER_TEMP/aino-starter" --package dev.aino.starter --name "Aino Starter"
+          python3 "$RUNNER_TEMP/aino-starter/android/build_apk.py"
       - uses: actions/upload-artifact@v4
         with:
           name: aino-android-arm64
           path: android/build/aino-gallery.apk
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: aino-android-starter
+          path: ${{ runner.temp }}/aino-starter/android/build/starter.apk
           if-no-files-found: error
