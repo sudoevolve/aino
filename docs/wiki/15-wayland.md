@@ -37,8 +37,7 @@ sudo apt install libwayland-client0 libwayland-cursor0 libxkbcommon0 \
 只匹配 DejaVu Sans 通常表示未安装 CJK 字体。安装后重启应用以重建回退链。
 缺字时显示字体的缺字标记，并向 stderr 报告一次，不静默隐藏文字。
 
-SSH 示例额外使用 `-DAINO_BUILD_SSH=ON`，并安装 libssh2 开发库。
-`WAYLAND_DISPLAY` 和 `XDG_RUNTIME_DIR` 必须指向当前桌面会话；通过 SSH 登录的纯终端通常没有该会话。
+`WAYLAND_DISPLAY` 和 `XDG_RUNTIME_DIR` 必须指向当前桌面会话；远程登录的纯终端通常没有该会话。
 连接失败或必要运行库缺失时 `Window::ok()` 返回 false，并向 stderr 写出原因。
 
 ## 窗口、缩放与调度
@@ -78,7 +77,6 @@ compositor 提供 text-input-v3 时，输入框发送光标矩形、密码/多�
 异步读取通过 socket 可读事件及期限接入多窗口主循环，等待期间所有窗口继续响应。
 为限制未完成请求，最多保留八个剪贴板 source 和八条发送流；达到上限时拒绝新请求。
 后台发送不会阻塞 UI，应用退出后的剪贴板保留取决于桌面剪贴板管理器。
-SSH 示例接收 `text/uri-list` 形式的本地文件拖放，以复制动作上传到当前目录。
 头文件尚未提供公开拖放 API。没有注册接收器的窗口会拒绝拖放。
 
 ## 桌面标识与图标

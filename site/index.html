@@ -71,14 +71,14 @@
           <div class="section-heading"><div><p class="eyebrow">熟悉的桌面质感</p><h2 id="design-title">精致，<br>落在每一处细节。</h2></div><p>清晰的层级、柔和的分组、自然的深浅主题。<br>从设置页到工作台，让内容始终成为主角。</p></div>
           <div class="showcase-grid">
             <article class="showcase settings-showcase"><div class="showcase-copy"><p class="eyebrow">布局与主题</p><h3>井井有条。<br>也赏心悦目。</h3><p>侧栏、分组设置与完整的交互控件，<br>组合出属于你的应用。</p><a href="?page=02-style-and-theme.md">探索样式与主题 ↗</a></div><a data-repo-link="screenshots/sidebar-settings.png"><img data-repo-image="screenshots/sidebar-settings.png" alt="侧栏设置示例的分组卡片、开关和选择器" loading="lazy" width="1350" height="1020"></a></article>
-            <article class="showcase ssh-showcase"><div class="showcase-copy"><p class="eyebrow">不止于展示</p><h3>从界面，<br>到真正的工作台。</h3><p>看看 SSH 示例如何组合终端、<br>文件浏览与多会话交互。</p><a href="https://github.com/sudoevolve/aino/tree/main/examples">查看示例源码 ↗</a></div><a data-repo-link="screenshots/ssh-workspace.png"><img data-repo-image="screenshots/ssh-workspace.png" alt="SSH 客户端的终端与远程文件工作台" loading="lazy" width="1320" height="820"></a></article>
+            <article class="showcase primitives-showcase"><div class="showcase-copy"><p class="eyebrow">不止于展示</p><h3>从基本图元，<br>到完整的界面。</h3><p>从曲线、渐变到参数调节，<br>探索 CPU 绘制与实时交互。</p><a href="https://github.com/sudoevolve/aino/tree/main/examples">查看示例源码 ↗</a></div><a data-repo-link="screenshots/primitives.png"><img data-repo-image="screenshots/primitives.png" alt="基础图元示例的预览与参数设置" loading="lazy" width="1350" height="1020"></a></article>
           </div>
           <p class="caption">以上为 Windows 示例实窗截图。<a href="?page=14-platform-status.md">查看各平台支持范围与功能边界 ↗</a></p>
         </div>
       </section>
       <section id="get-started" class="section code-section" aria-labelledby="start-title">
         <div class="wrap code-layout">
-          <div class="code-copy"><p class="eyebrow">从第一行开始</p><h2 id="start-title">小小的开始。<br>完整的可能。</h2><p>创建窗口，描述界面，交给事件循环。<br>从最小示例开始，逐步构建你的工具。</p><div class="actions"><a class="button" href="?page=01-quickstart.md">阅读快速开始</a><a class="text-link" href="https://raw.githubusercontent.com/sudoevolve/aino/main/aino.hpp" download>下载 aino.hpp ↓</a></div><p class="note">仅在一个编译单元中定义 AINO_IMPLEMENTATION。<br>各平台系统库及可选 SSH 依赖见构建说明。</p></div>
+          <div class="code-copy"><p class="eyebrow">从第一行开始</p><h2 id="start-title">小小的开始。<br>完整的可能。</h2><p>创建窗口，描述界面，交给事件循环。<br>从最小示例开始，逐步构建你的工具。</p><div class="actions"><a class="button" href="?page=01-quickstart.md">阅读快速开始</a><a class="text-link" href="https://raw.githubusercontent.com/sudoevolve/aino/main/aino.hpp" download>下载 aino.hpp ↓</a></div><p class="note">仅在一个编译单元中定义 AINO_IMPLEMENTATION。<br>各平台系统库见构建说明。</p></div>
           <div class="code-window"><div class="code-title"><span class="window-dots" aria-hidden="true"><i></i><i></i><i></i></span><span>hello.cpp</span><span>C++17</span></div><pre aria-label="最小窗口 C++ 示例"><code><span class="syntax-muted">#define</span> AINO_IMPLEMENTATION
 <span class="syntax-muted">#include</span> <span class="syntax-string">"aino.hpp"</span>
 
@@ -109,7 +109,7 @@ cmake --build build --config Release</code></pre></div>
       </section>
       <section id="help" class="section help-section" aria-labelledby="help-title">
         <div class="wrap help-layout"><div><p class="eyebrow">再了解一点</p><h2 id="help-title">你可能<br>还想知道。</h2></div><div class="questions">
-          <details><summary>是否需要 GPU 或第三方 UI 框架？</summary><p>核心通过 CPU 光栅化，并使用系统窗口、字体和绘图接口；不需要 GPU 图形 API 或第三方 UI 框架。Linux 的字体和图像功能使用系统运行库，可选 SSH 示例使用 libssh2。具体要求见<a href="?page=01-quickstart.md">构建说明</a>。</p></details>
+          <details><summary>是否需要 GPU 或第三方 UI 框架？</summary><p>核心通过 CPU 光栅化，并使用系统窗口、字体和绘图接口；不需要 GPU 图形 API 或第三方 UI 框架。Linux 的字体和图像功能使用系统运行库。具体要求见<a href="?page=01-quickstart.md">构建说明</a>。</p></details>
           <details><summary>空闲时，CPU 仍会持续绘制吗？</summary><p>窗口在无事件时阻塞等待，后台状态变化后主动唤醒。光标闪烁、动画和持续播放仍需要更新，实际 CPU 开销随场景变化。缓存预算和采样方法见<a href="?page=10-performance.md">性能与资源</a>。</p></details>
           <details><summary>三个平台的支持范围一样吗？</summary><p>Windows、macOS 和 Linux 原生后端已存在，Linux 可选 X11 或原生 Wayland。输入法、多显示器、系统互通与无障碍能力仍有不同边界，接入前请查看<a href="?page=14-platform-status.md">平台能力矩阵</a>及<a href="?page=15-wayland.md">Wayland 教程</a>。</p></details>
           <details><summary>Wiki 教程在哪里维护？</summary><p>正文直接读取仓库 <code>docs/wiki/</code> 中的 Markdown，目录来自教程索引。阅读页可通过“查看 Markdown”回到原文件。工程审查记录独立放在 <code>docs/reviews/</code>。</p></details>

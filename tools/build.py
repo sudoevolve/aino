@@ -16,7 +16,7 @@ parser.add_argument("--out", help="输出路径，相对路径以 build 为根�
 args = parser.parse_args()
 SRC = os.path.abspath(os.path.join(ROOT, args.src))
 stem = os.path.splitext(os.path.basename(SRC))[0]
-target = "aino_ssh" if stem == "ssh_client" else "aino_" + stem
+target = "aino_" + stem
 OUT = os.path.abspath(os.path.join(BUILD_DIR, args.out or (target + ".exe")))
 
 

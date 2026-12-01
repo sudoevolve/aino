@@ -27,7 +27,7 @@ jobs:
             libxkbcommon0 libfreetype6 libfontconfig1 libgdk-pixbuf-2.0-0 fonts-noto-cjk
       - name: Build release probes without X11
         run: |
-          cmake -S . -B build/wayland -DAINO_WAYLAND=ON -DAINO_BUILD_TESTS=ON -DAINO_BUILD_SSH=OFF
+          cmake -S . -B build/wayland -DAINO_WAYLAND=ON -DAINO_BUILD_TESTS=ON
           cmake --build build/wayland --parallel 2 --target aino_test_wayland aino_test_window_wake aino_test_smoke aino_test_pixels aino_test_link_contract
       - name: Native protocol and lifecycle checks
         shell: bash
@@ -78,66 +78,26 @@ jobs:
         if: runner.os == 'Windows'
         uses: ilammy/msvc-dev-cmd@v1
 
-      - name: X11, fonts, SSH headers and virtual display
+      - name: X11, fonts and virtual display
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             libx11-dev libgdk-pixbuf-2.0-0 librsvg2-common adwaita-icon-theme \
-            libfreetype6 libfontconfig1 libfontconfig libssh2-1-dev \
+            libfreetype6 libfontconfig1 libfontconfig \
             xvfb xfonts-base fonts-dejavu-core fonts-noto-cjk
           fc-cache -f
 
-      - name: macOS SSH development library
-        if: runner.os == 'macOS'
-        run: brew install libssh2
-
-      - name: Prepare pinned MSVC SSH dependencies
+      - name: Configure core on Windows
         if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          New-Item -ItemType Directory -Force build/third_party | Out-Null
-          $packages = @(
-            @{url='https://www.libssh2.org/download/libssh2-1.11.1.tar.gz'; file='libssh2.tar.gz'; hash='d9ec76cbe34db98eec3539fe2c899d26b0c837cb3eb466a56b0f109cabf658f7'},
-            @{url='https://github.com/Mbed-TLS/mbedtls/archive/refs/tags/v3.6.2.tar.gz'; file='mbedtls.tar.gz'; hash='f4a876b1f6921ad0aefb445f974ef62414d33928640b2c45555c5e64a196a1a8'}
-          )
-          foreach ($package in $packages) {
-            $archive = Join-Path 'build/third_party' $package.file
-            Invoke-WebRequest $package.url -OutFile $archive
-            if ((Get-FileHash $archive -Algorithm SHA256).Hash.ToLowerInvariant() -ne $package.hash) { throw 'SSH source checksum mismatch' }
-            tar -xzf $archive -C build/third_party
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          }
-          python tools/build_mbedtls_static.py
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $deps = (Resolve-Path build/third_party).Path
-          cmake -S "$deps/libssh2-1.11.1" -B "$deps/l2mbed" -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DBUILD_STATIC_LIBS=ON -DBUILD_EXAMPLES=OFF -DBUILD_TESTING=OFF -DENABLE_ZLIB_COMPRESSION=OFF -DCRYPTO_BACKEND=mbedTLS -DCMAKE_POLICY_DEFAULT_CMP0091=NEW -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded "-DMBEDTLS_INCLUDE_DIR=$deps/mbedtls-3.6.2/include" "-DMBEDCRYPTO_LIBRARY=$deps/mbedtls-3.6.2/mbedtls_all.lib"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cmake --build "$deps/l2mbed" --config Release
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        run: cmake -S . -B build/ci -DAINO_BUILD_TESTS=ON
 
-      - name: Configure with SSH on Windows
-        if: runner.os == 'Windows'
-        run: cmake -S . -B build/ci -DAINO_BUILD_TESTS=ON -DAINO_BUILD_SSH=ON
-
-      - name: Configure with SSH on Linux and macOS
+      - name: Configure core on Linux and macOS
         if: runner.os != 'Windows'
-        run: cmake -S . -B build/ci -DCMAKE_BUILD_TYPE=Release -DAINO_BUILD_TESTS=ON -DAINO_BUILD_SSH=ON
+        run: cmake -S . -B build/ci -DCMAKE_BUILD_TYPE=Release -DAINO_BUILD_TESTS=ON
 
       - name: Build examples and probes
         run: cmake --build build/ci --config Release --parallel 2
-
-      - name: Isolated SSH server dependency
-        run: python -m pip install paramiko==4.0.0
-
-      - name: Local SSH and transfer release checks on Windows
-        if: runner.os == 'Windows'
-        run: python tools/ssh_release_check.py --engine build/ci/Release/aino_test_ssh_protocol.exe --ui build/ci/Release/aino_test_ssh_ui.exe
-
-      - name: Local SSH and high descriptor release checks on POSIX
-        if: runner.os != 'Windows'
-        run: python tools/ssh_release_check.py --engine build/ci/aino_test_ssh_protocol
 
       - name: CTest
         if: runner.os != 'Linux'

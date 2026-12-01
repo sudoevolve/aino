@@ -16,16 +16,13 @@ jobs:
       - uses: actions/checkout@v4
       - name: Linux development libraries
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libx11-dev libssh2-1-dev
-      - name: macOS SSH library
-        if: runner.os == 'macOS'
-        run: brew install libssh2
+        run: sudo apt-get update && sudo apt-get install -y libx11-dev
       - name: Configure Windows core examples
         if: runner.os == 'Windows'
-        run: cmake -S . -B build/ci -DAINO_BUILD_TESTS=OFF -DAINO_BUILD_SSH=OFF
-      - name: Configure Linux and macOS examples with SSH
+        run: cmake -S . -B build/ci -DAINO_BUILD_TESTS=OFF
+      - name: Configure Linux and macOS core examples
         if: runner.os != 'Windows'
-        run: cmake -S . -B build/ci -DCMAKE_BUILD_TYPE=Release -DAINO_BUILD_TESTS=OFF -DAINO_BUILD_SSH=ON
+        run: cmake -S . -B build/ci -DCMAKE_BUILD_TYPE=Release -DAINO_BUILD_TESTS=OFF
       - name: Compile examples
         run: cmake --build build/ci --config Release --parallel 2
 
@@ -34,9 +31,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: SSH development library
-        run: sudo apt-get update && sudo apt-get install -y libssh2-1-dev
       - name: Configure without X11 or Wayland development headers
-        run: cmake -S . -B build/wayland -DCMAKE_BUILD_TYPE=Release -DAINO_WAYLAND=ON -DAINO_BUILD_TESTS=OFF -DAINO_BUILD_SSH=ON
+        run: cmake -S . -B build/wayland -DCMAKE_BUILD_TYPE=Release -DAINO_WAYLAND=ON -DAINO_BUILD_TESTS=OFF
       - name: Compile native Wayland examples
         run: cmake --build build/wayland --parallel 2

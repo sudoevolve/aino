@@ -52,7 +52,6 @@
 ## 参考示例
 
 - 设置页、标题与说明、右侧开关：`examples/sidebar_demo.cpp`。
-- 分组连接列表、行内操作、长列表滚动：`examples/ssh_client.cpp`。
 - 组件展示、响应式卡片、文字测量：`examples/gallery.cpp`。
 - 固定底部偏好卡片与列表避让：`examples/function_viewer.cpp`。
 - 计时器页面与底部设置：`examples/pomodoro.cpp`。

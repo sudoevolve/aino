@@ -42,10 +42,9 @@ CMake 自动扫描 `examples/*.cpp`，每个文件生成 `aino_<文件名>` 目�
 | `pomodoro.cpp` | `aino_pomodoro` | 番茄钟、侧栏布局、专注与休息计时 |
 | `primitives_demo.cpp` | `aino_primitives_demo` | 图形、阴影、裁剪、变换、系统图标和背景模糊 |
 | `function_viewer.cpp` | `aino_function_viewer` | 函数曲线、自定义表达式、采样缓存 |
-| `ssh_client.cpp` | `aino_ssh` | 可选 SSH/SFTP 客户端 |
 
 建议按 `sidebar_demo` → `primitives_demo` → `pomodoro` → `gallery` 的顺序阅读。
-前两个示例适合复制起步；Gallery 是组件参考，函数显示器和 SSH 是完整应用示例。
+前两个示例适合复制起步；Gallery 是组件参考，函数显示器是完整应用示例。
 应用持有业务状态，文件内的 `draw_*` 函数组织页面，`main` 只负责建窗与事件循环；
 布局和样式保留在各示例内。常规应用使用公开 API，`impl`、`detail` 属于实现细节。
 
@@ -70,45 +69,10 @@ Windows 回归构建入口 `python tools/build.py` 默认构建 Release 画廊�
 曲线、导数和标量场网格在公式、参数、时间或视图变化时重新采样，移动准星及切换主题复用缓存。
 缓存减少计算，不缓存整幅图像；暂停时鼠标交互仍会绘制当前画面。
 
-### 可选 SSH 示例
-
-SSH 额外依赖 libssh2。MSVC 配置使用 `AINO_SSH_DEPS` 指向的预编译 libssh2 + mbedTLS
-目录，默认 `build/third_party`；发布构建的依赖和客户端统一使用 `/MT`。
-其它工具链通过 `find_path` / `find_library` 查找 libssh2 开发库及 Threads。
-SSH 默认关闭。使用 `-DAINO_BUILD_SSH=ON` 启用；显式启用但缺少依赖时配置失败，避免发布缺失功能的产物。
-
-指定私钥路径时，密码字段用作私钥口令；未指定私钥时用于密码/键盘交互认证。
-主机和用户名会清理两端空白；内部的非法控制字符在保存及连接前拒绝，密码和私钥口令不做去空白处理。
-单行输入和粘贴会过滤 Tab、换行等控制字符；认证错误显示本次尝试的用户名，便于与服务端账号核对。
-未加密私钥允许空口令。主机密钥记录位于 `~/.aino_ssh/known_hosts`，首次连接采用 TOFU；
-记录不匹配、无法读取或无法持久化新记录都会拒绝连接。该格式为本示例专用，不能直接替换 OpenSSH 的文件。
-
-连接配置、下载目录和主机记录使用同目录临时文件加原子替换，
-写入、同步或替换失败会返回错误，保留旧文件及待保存的连接表单。原子替换不承诺断电恢复，
-也不合并多个进程同时修改同一配置的内容。上传从已打开文件查询 64 位长度，避免 `ftell` 的 2 GB 边界。
-记住的密码使用当前用户的系统凭据保护：Windows DPAPI、macOS Keychain、Linux Secret Service
-（运行时需要 libsecret）。Linux/macOS 配置仅保存凭据引用；服务不可用时保存明确失败，
-不会退回弱混淆。不支持明文或 XOR 密码记录；读取时提示重新输入，并保留尚未替换的原记录。
-配置不是跨用户的密码导出格式；更换电脑应重新输入密码。删除连接或取消记住密码后，保存成功才清理旧凭据。
-配置读取及系统凭据事务在单个可等待退出的后台任务中执行，完成后更新界面快照。
-未修改的密码复用现有凭据；损坏或含未知字段的配置禁止覆盖保存，保存开始时发现原文变化也会拒绝覆盖。
-该检查不替代跨进程事务锁，不承诺并发修改合并。
-上传/下载先写同目录独占临时文件，校验长度和关闭结果后替换最终目标；服务端不支持安全替换时报告失败。
-libssh2 ≥ 1.11.1 优先使用 OpenSSH 的 POSIX rename 扩展；旧库或不支持扩展的 SFTP v3 服务
-可能拒绝覆盖已有目标，客户端不会先删除旧文件来绕过限制。上传源仅支持普通文件，拒绝设备与 FIFO。
-上传新目标使用私有权限；替换已有文件时尝试保留 mode/UID/GID，失败放弃提交。Windows 本地替换使用
-ReplaceFile 保留目标 ACL；POSIX ACL/xattr 与硬链接共享 inode 语义尚未保留。替换回复丢失时报告结果不确定。
-认证完成后，终端、PTY 和 SFTP 的 libssh2 调用由单个 I/O owner 串行执行，命令通过有界队列提交。
-网络 EAGAIN 等待不持应用锁，并保留重试参数与缓冲。普通请求截止时间为 20 秒；
-传输取消停止新数据，并为协议收尾提供最多约 2 秒的网络等待，超时会断开整条会话。
-本地分块读写、同步与替换由会话的单个磁盘线程执行，协议线程在等待期间继续服务终端。
-这不是本地文件同步或系统调度的严格实时保证。会话退出通过 shutdown 打断网络等待；
-DNS 请求只持有独立结果，可取消会话等待，最多八个未完成解析任务、20 秒连接侧期限。
-
 ### 发布时构建和运行回归
 
 ```sh
-cmake -S . -B build/test -DCMAKE_BUILD_TYPE=Release -DAINO_BUILD_TESTS=ON -DAINO_BUILD_SSH=OFF
+cmake -S . -B build/test -DCMAKE_BUILD_TYPE=Release -DAINO_BUILD_TESTS=ON
 cmake --build build/test --config Release --parallel 2
 ctest --test-dir build/test -C Release --output-on-failure --parallel 2
 ```
@@ -122,127 +86,7 @@ Windows GDI 夹具只在 Windows 编译，名称中出现 `macos` 不表示已�
 
 日常 push / PR 由 `.github/workflows/build.yml` 仅编译示例；
 发布或手动发布验收使用 `.github/workflows/regression.yml` 与发布工作流运行回归。
-三个平台的发布验收均显式启用 SSH；Windows 工作流按固定源码摘要构建 /MT 依赖。
 CI 配置存在不等于本地已经跑过其它平台。
-
-客户端的连接、文件操作和传输都在后台执行。切换标签或返回启动页后，传输继续，
-各标签的终端输出仍会解析；连接等待不再驱动持续动画。
-“打开配置文件”调用系统编辑器，打开当前用户的 `.ssh/config`；VSCode 指定配置导入的
-连接会打开对应来源文件。没有文件关联时 Windows 使用系统记事本。保存后点击“重新导入连接”
-刷新列表；该操作不会中断现有会话。客户端不再内置 SSH 配置文本编辑器。
-顶部工具栏提供新建连接、连接管理、打开配置文件、重新导入连接及主题切换。
-左侧工作区在“连接”和“远程文件”之间切换，可通过左上角按钮收起，也可拖动分隔线调整宽度。
-连接列表支持搜索名称、主机和用户；点击条目返回已有会话，右侧连接按钮可新开会话。
-会话标签栏复用 `ui.tabs()`，支持状态标记、逐项关闭及溢出翻页；连接管理页与会话可以随时切换。
-终端右键可复制、粘贴和全选。快捷键为 `Ctrl+Shift+C/V/A`，macOS 也支持 `⌘C/V/A`。
-全选包含回滚记录。终端按远端程序的 bracketed paste 模式发送粘贴内容，普通模式下粘贴多行会先确认。
-
-“远程文件”支持按名称搜索和右键操作。双击目录进入，双击文件下载，也可以用方向键选中条目，按 Enter 打开或下载。
-`F2` 重命名，`Delete` 打开删除确认，`F5` 刷新，`Backspace` 返回上级。
-在地址栏输入路径后按 Enter 打开。成功读到目录后，新的路径才会成为文件操作的目标。
-
-Windows 和原生 Wayland 可以把多个本地文件拖到远程列表，文件会依次上传到当前目录。
-Windows 的上传对话框也支持多选。每个会话最多保留 128 个待上传文件，底部会显示待传数量。
-下载保存到本地保存目录。遇到同名目标会报告冲突并保留已有文件。
-传输状态最多约每 33 ms 通知界面一次，底部“取消”立即通知 I/O 等待，并显示“取消中…”直到收尾完成。
-取消也会清空当前会话的待上传队列。
-调整窗口尺寸只提交最新 PTY 尺寸，由 I/O owner 发送。SFTP 等待响应时可服务终端；待发半包必须先以原参数恢复。
-提交前取消保留原目标并清理临时文件；已进入原子替换时报告实际提交结果，回复丢失时结果不确定。
-断线可能遗留远端临时文件，界面显示清理路径。目录传输和断点续传暂未支持。
-
-以下预览来自程序原生窗口。连接和文件内容均为演示数据。
-
-![SSH 连接管理](../../screenshots/ssh-connections.png)
-
-![SSH 远程文件与终端工作区](../../screenshots/ssh-workspace.png)
-
-MSVC x64 的依赖准备：将 libssh2 1.11.1 和 mbedTLS 3.6.2 源码分别解压到
-`build/third_party/libssh2-1.11.1` 与 `build/third_party/mbedtls-3.6.2`，
-确认其中分别包含 `include/libssh2.h` 和 `library/*.c`。然后在仓库根目录的
-**x64 Native Tools / Developer PowerShell** 中执行（需 CMake 和 Ninja）：
-
-```powershell
-python tools/build_mbedtls_static.py
-$deps = (Resolve-Path build/third_party).Path
-cmake -S "$deps/libssh2-1.11.1" -B "$deps/l2mbed" -G Ninja `
-  -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DBUILD_STATIC_LIBS=ON `
-  -DBUILD_EXAMPLES=OFF -DBUILD_TESTING=OFF -DENABLE_ZLIB_COMPRESSION=OFF `
-  -DCRYPTO_BACKEND=mbedTLS -DCMAKE_POLICY_DEFAULT_CMP0091=NEW `
-  -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded `
-  "-DMBEDTLS_INCLUDE_DIR=$deps/mbedtls-3.6.2/include" `
-  "-DMBEDCRYPTO_LIBRARY=$deps/mbedtls-3.6.2/mbedtls_all.lib"
-cmake --build "$deps/l2mbed" --config Release
-cmake -S . -B build -DAINO_BUILD_SSH=ON
-cmake --build build --config Release --target aino_ssh
-```
-
-`build/` 是构建目录，不属于核心库分发；仓库不自动下载 SSH 依赖。安装好依赖后，
-`python tools/build_ssh.py app` 也可构建客户端，`term` 构建终端解析探针，`ui` 构建界面探针。
-`--asan` 使用当前 MSVC 工具链的 ASan x64 运行库，并复制到 EXE 旁。
-发布构建的 libssh2、mbedTLS 与客户端统一使用 `/MT`；已有 `/MD` 依赖必须按上述命令
-重新构建，不能混用 CRT。`--asan` 仍需要对应的 ASan 诊断运行库，不作为单文件发布产物。
-
-MinGW 使用 libssh2 的 WinCNG 后端时，面向 Windows 10 及以上系统须显式启用
-`-DENABLE_ECDSA_WINCNG=ON`，以编入 ECDH 密钥交换。仅有源码中的算法优先级列表
-不会为依赖库增加算法；未启用时可能能编译、开窗，却无法与目标 SSH 服务器协商。
-例如对已解压的 libssh2 1.11.1，使用 MinGW 工具链配置：
-
-```powershell
-cmake -S "$deps/libssh2-1.11.1" -B "$deps/l2wincng" -G "MinGW Makefiles" `
-  -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DBUILD_STATIC_LIBS=ON `
-  -DBUILD_EXAMPLES=OFF -DBUILD_TESTING=OFF -DENABLE_ZLIB_COMPRESSION=OFF `
-  -DCRYPTO_BACKEND=WinCNG -DENABLE_ECDSA_WINCNG=ON
-cmake --build "$deps/l2wincng" --parallel 2
-```
-
-主项目使用 `AINO_LIBSSH2_INCLUDE_DIR` 和 `AINO_LIBSSH2_LIBRARY` 指向该库的头文件目录和
-静态库文件。启用 SSH 和测试时，CTest 的 `ssh_crypto` 会检查实际链接库是否具备
-Curve25519/ECDH，不连接服务器，也不访问用户配置或凭据。此项通过仍不能代替真实握手和认证。
-
-Windows 单文件发布可使用提供完整静态运行时的 MinGW（例如已安装的 w64devkit）。
-在新的构建目录中指定工具链，依赖库也用同一工具链构建；仅修改当前 PowerShell 的 PATH：
-
-```powershell
-$mingw = 'C:/Tools/w64devkit/bin'
-$env:PATH = "$mingw;" + $env:PATH
-$deps = (Resolve-Path build/third_party).Path
-cmake -S "$deps/libssh2-1.11.1" -B "$deps/l2wincng-static" -G 'MinGW Makefiles' `
-  "-DCMAKE_C_COMPILER=$mingw/gcc.exe" "-DCMAKE_MAKE_PROGRAM=$mingw/mingw32-make.exe" `
-  -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DBUILD_STATIC_LIBS=ON `
-  -DBUILD_EXAMPLES=OFF -DBUILD_TESTING=OFF -DENABLE_ZLIB_COMPRESSION=OFF `
-  -DCRYPTO_BACKEND=WinCNG -DENABLE_ECDSA_WINCNG=ON
-cmake --build "$deps/l2wincng-static" --parallel 3
-cmake -S . -B build/ssh-static -G 'MinGW Makefiles' `
-  "-DCMAKE_CXX_COMPILER=$mingw/g++.exe" "-DCMAKE_MAKE_PROGRAM=$mingw/mingw32-make.exe" `
-  -DCMAKE_BUILD_TYPE=Release -DAINO_STATIC_EXE=ON -DAINO_BUILD_SSH=ON -DAINO_BUILD_TESTS=ON `
-  "-DAINO_LIBSSH2_INCLUDE_DIR=$deps/libssh2-1.11.1/include" `
-  "-DAINO_LIBSSH2_LIBRARY=$deps/l2wincng-static/src/libssh2.a"
-cmake --build build/ssh-static --parallel 3
-ctest --test-dir build/ssh-static --output-on-failure
-```
-
-`AINO_STATIC_EXE=ON` 在静态运行时不完整时直接报错，不再自动回退为 EXE 加 DLL。
-MinGW 的 SSH 产物在构建后及 `ssh_static_runtime` 测试中检查实际导入表，只允许 Windows
-系统 DLL；`libwinpthread`、libstdc++、libgcc 或第三方加密 DLL 都会使检查失败。
-
-后台传输的定向检查使用仓库自带的本地服务器。测试工具另需 Python `paramiko`，
-仅用于检查，不是客户端运行依赖。在终端 A 启动：
-
-```powershell
-python tools/dev_ssh_server.py --port 2228 --root build/ssh-session-server
-```
-
-在终端 B 编译并运行；`ssh_ui_probe` 自行创建并检查专用临时目录，退出时清理：
-
-```powershell
-python tools/build_ssh.py ui
-.\build\ssh_ui_probe.exe --local-transfer 2228
-```
-
-该检查只连接 `127.0.0.1`，使用 `demo/demo`；测试后在终端 A 按 `Ctrl+C` 停止服务器。
-客户端需要独立的配置目录时，可显式设置 `AINO_SSH_HOME`，它同时重定向连接配置、
-主机密钥记录、下载目录偏好和 `.ssh/config`；未设置时仍使用当前用户的目录。
-仅修改 `USERPROFILE` 无法覆盖 Windows 系统账户 API 返回的主目录，不应用于测试隔离。
 
 ## 3. 单独编译应用
 

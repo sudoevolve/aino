@@ -1275,7 +1275,7 @@ void draw_about(Ui &ui, App &a, Rect b) {
 
     // 许可证清单：居中、11 号三级灰，和 macOS About 面板底部的致谢同一个调子。
     const char *licenses[] = {"aino · Apache-2.0", "FreeType · FreeType License / GPLv2",
-                              "fontconfig · MIT 风格许可", "libssh2 · BSD-3-Clause", "mbedTLS · Apache-2.0"};
+                              "fontconfig · MIT 风格许可"};
     for (const char *line : licenses) {
         ui.draw_text(line, {x, y, w, 18}, sub, Style().font(11).center());
         y += 18;

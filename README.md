@@ -133,9 +133,6 @@ Visual Studio 产物在 `build/Release/`，Ninja/Makefiles 通常在 `build/`。
 cmake --build build --config Release --target aino_primitives_demo
 ```
 
-`ssh_client.cpp` 的构建目标为 `aino_ssh`，需额外安装 libssh2（MSVC 使用预编译 libssh2 + mbedTLS）。
-默认关闭，`-DAINO_BUILD_SSH=ON` 显式启用并检查依赖；详见 [构建说明](docs/wiki/01-quickstart.md)。
-
 `win.run(frame_cb)` 管理主循环，窗口按需重绘；动画与后台数据更新方式见
 [快速开始](docs/wiki/01-quickstart.md)。
 
@@ -160,7 +157,6 @@ examples/sidebar_demo.cpp    侧栏导航与设置
 examples/pomodoro.cpp        番茄钟
 examples/primitives_demo.cpp 基础图元
 examples/function_viewer.cpp 函数可视化
-examples/ssh_client.cpp      SSH/SFTP 客户端（可选依赖）
 docs/wiki/                   正式教程与 API
 docs/reviews/                工程审查与历史记录
 docs/design/                 设计研究

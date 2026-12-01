@@ -22,7 +22,7 @@ def find_exe():
     if override:
         return os.path.abspath(override)
     candidates = [os.path.join(ROOT, "build", sub, "aino_gallery.exe")
-                  for sub in ("", "Release", "Debug", "ssh-static")]
+                  for sub in ("", "Release", "Debug")]
     existing = [path for path in candidates if os.path.isfile(path)]
     return max(existing, key=os.path.getmtime) if existing else candidates[0]
 

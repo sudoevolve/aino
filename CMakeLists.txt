@@ -125,81 +125,11 @@ function(aino_configure_target name)
     endif()
 endfunction()
 
-option(AINO_BUILD_SSH "构建 SSH 客户端示例（需要第三方静态依赖）" OFF)
-set(AINO_SSH_DEPS "${CMAKE_CURRENT_SOURCE_DIR}/build/third_party"
-    CACHE PATH "libssh2 / mbedTLS 依赖目录")
-
-function(aino_add_ssh source)
-    if(NOT AINO_BUILD_SSH)
-        return()
-    endif()
-    if(WIN32 AND MSVC)
-        set(_ssh_l2_inc  "${AINO_SSH_DEPS}/libssh2-1.11.1/include")
-        # 此目录由仓库脚本生成 /MT 依赖，SSH 目标显式匹配，避免默认 /MD 混链。
-        set(_ssh_l2_bld  "${AINO_SSH_DEPS}/l2mbed/src")
-        set(_ssh_mbed_inc "${AINO_SSH_DEPS}/mbedtls-3.6.2/include")
-        set(_ssh_mbed_lib "${AINO_SSH_DEPS}/mbedtls-3.6.2/mbedtls_all.lib")
-
-        set(_ssh_missing "")
-        foreach(_p "${_ssh_l2_inc}/libssh2.h" "${_ssh_l2_bld}/libssh2_config.h"
-                   "${_ssh_l2_bld}/libssh2.lib" "${_ssh_mbed_lib}")
-            if(NOT EXISTS "${_p}")
-                list(APPEND _ssh_missing "${_p}")
-            endif()
-        endforeach()
-
-        if(_ssh_missing)
-            list(JOIN _ssh_missing "\n    " _ssh_msg)
-            message(FATAL_ERROR
-                "无法构建 aino_ssh —— 缺第三方静态依赖：\n    ${_ssh_msg}\n"
-                "  依赖构建说明见 docs/wiki/01-quickstart.md。")
-        else()
-            aino_add_demo(aino_ssh "${source}" NATIVE_ENTRY)
-            set_property(TARGET aino_ssh PROPERTY MSVC_RUNTIME_LIBRARY MultiThreaded)
-            target_include_directories(aino_ssh PRIVATE
-                "${_ssh_l2_inc}" "${_ssh_l2_bld}" "${_ssh_mbed_inc}")
-            target_compile_definitions(aino_ssh PRIVATE NOMINMAX)
-            # 链接顺序：libssh2 依赖 mbedtls，所以 mbedtls 放后面。
-            target_link_libraries(aino_ssh PRIVATE
-                "${_ssh_l2_bld}/libssh2.lib" "${_ssh_mbed_lib}"
-                msimg32
-                ws2_32 crypt32 bcrypt
-                shell32 ole32 uuid comdlg32)
-        endif()
-    else()
-        find_path(AINO_LIBSSH2_INCLUDE_DIR libssh2.h)
-        find_library(AINO_LIBSSH2_LIBRARY NAMES ssh2 libssh2)
-        if(NOT AINO_LIBSSH2_INCLUDE_DIR OR NOT AINO_LIBSSH2_LIBRARY)
-            message(FATAL_ERROR "AINO_BUILD_SSH=ON requires libssh2 development headers and library")
-        endif()
-        aino_add_demo(aino_ssh "${source}" NATIVE_ENTRY)
-        target_include_directories(aino_ssh PRIVATE "${AINO_LIBSSH2_INCLUDE_DIR}")
-        find_package(Threads REQUIRED)
-        target_link_libraries(aino_ssh PRIVATE "${AINO_LIBSSH2_LIBRARY}" Threads::Threads)
-        if(WIN32)
-            target_link_libraries(aino_ssh PRIVATE ws2_32 crypt32 bcrypt shell32 ole32 uuid msimg32 comdlg32)
-        endif()
-        if(APPLE)
-            target_link_libraries(aino_ssh PRIVATE "-framework Security")
-        endif()
-    endif()
-    if(TARGET aino_ssh AND MINGW AND AINO_STATIC_EXE)
-        add_custom_command(TARGET aino_ssh POST_BUILD
-            COMMAND ${CMAKE_COMMAND} "-DEXE=$<TARGET_FILE:aino_ssh>" "-DOBJDUMP=${CMAKE_OBJDUMP}"
-                -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/CheckStaticRuntime.cmake"
-            VERBATIM)
-    endif()
-endfunction()
-
 # 每个顶层 .cpp 是一个独立示例；添加或删除文件会触发重新配置。
 file(GLOB AINO_EXAMPLE_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/examples/*.cpp")
 foreach(source IN LISTS AINO_EXAMPLE_SOURCES)
     get_filename_component(stem "${source}" NAME_WE)
-    if(stem STREQUAL "ssh_client")
-        aino_add_ssh("${source}")
-    else()
-        aino_add_demo("aino_${stem}" "${source}")
-    endif()
+    aino_add_demo("aino_${stem}" "${source}")
 endforeach()
 
 option(AINO_BUILD_TESTS "构建 CTest 回归探针（含原生窗口测试）" OFF)

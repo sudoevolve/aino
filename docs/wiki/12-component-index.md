@@ -63,7 +63,6 @@
 | `tools/perf_bench.py` | 单组件静置、连续绘制与交互耗时对比 |
 | `tools/shot_pages.py` | 更新按分类截图，需人工检查文字和布局 |
 | `tools/child_window.py` | Windows 素材子窗口的创建、取消与回填 |
-| `tools/build_ssh.py` | 构建可选 SSH 应用及其探针，依赖准备见 [01](01-quickstart.md) |
 
 IME、字体、终端字节回放与光栅基准等专项工具保留在 `tools/probe/`，
 其中真实键盘和输入法检查需要人工运行，不放入默认回归。

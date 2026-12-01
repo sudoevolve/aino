@@ -99,7 +99,7 @@ h1, h2, h3 { line-height: 1.13; letter-spacing: -.045em; margin: 0; }
 .showcase a { font-size: 15px; }
 .showcase > a { display: block; }
 .showcase img { display: block; width: 100%; height: auto; border-radius: 9px; }
-.ssh-showcase { margin-top: 100px; }
+.primitives-showcase { margin-top: 100px; }
 .caption { text-align: center; margin-top: 34px; }
 .code-layout { display: grid; grid-template-columns: 1fr 1.15fr; align-items: center; gap: 65px; }
 .code-copy > p:not(.eyebrow) { color: var(--secondary); margin: 27px 0; }
@@ -236,7 +236,7 @@ th { background: var(--code); font-weight: 600; }
   .showcase { padding: 30px 22px 22px; border-radius: 20px; }
   .showcase h3 { font-size: 32px; }
   .showcase-copy { padding-left: 4px; padding-right: 4px; }
-  .ssh-showcase { margin-top: 0; }
+  .primitives-showcase { margin-top: 0; }
   .caption { font-size: 11px; }
   .code-copy > p:not(.eyebrow) { font-size: 16px; }
   .code-copy .note { font-size: 11px; }

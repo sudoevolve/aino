@@ -233,7 +233,7 @@ Android 没有滚轮，只有：
 - 触摸滚动手势 + 惯性（`begin_scroll` 那套之上）
 - 触摸下的 `pressed`/`hover` 语义修正；`hover_skip` 在触摸设备上默认关
 - 命中目标最小尺寸；安全区 insets（状态栏/手势条）
-- 验收：不接键盘，用手指走完 `sidebar_demo` 的每个开关和 `ssh_client` 的列表滚动
+- 验收：不接键盘，用手指走完 `sidebar_demo` 的每个开关和组件画廊的列表滚动
 
 ### P3 打磨（不封顶）
 
