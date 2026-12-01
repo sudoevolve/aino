@@ -8620,11 +8620,12 @@ bool Ui::textarea(std::string* value, const Rect& box, const Style& st) {
         }
         if (!undone && kin.ctrl_of('A')) { impl->sel_anchor = 0; impl->caret = n_cp; }
         if (!undone && kin.key_pressed[KEY_ESC]) { detail::drop_focus(impl); focused = false; }
-        // 字符输入（Enter 走上面的 KEY_ENTER，所以这里排除掉 ctrl 组合键）
+        // Tab 用于焦点遍历；字符消息可能晚于按键到达，不能只检查本帧 KEY_TAB。
+        // 剪贴板走独立路径，保留粘贴内容中的 Tab 缩进。
         if (!undone && !kin.ctrl() && impl->text_veto <= 0.0f && !kin.text_input.empty()) {
             edit_kind = detail::EDIT_TYPE;
             std::string ins;
-            for (char ch : kin.text_input) if (ch != '\r') ins.push_back(ch);
+            for (char ch : kin.text_input) if (ch != '\r' && ch != '\t') ins.push_back(ch);
             if (!ins.empty()) insert_text(ins);
         }
 

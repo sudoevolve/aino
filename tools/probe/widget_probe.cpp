@@ -311,6 +311,61 @@ static void test_sidebar_and_overlay_keyboard() {
     }
 }
 
+static void test_textarea_tab_navigation() {
+    std::printf("[20] Textarea Tab Navigation\n");
+    Surface s(420, 300);
+    Harness h(&s);
+    Driver d{h.ui, 420, 300};
+    auto& ui = h.ui;
+    std::string value = "first\nsecond";
+    const std::string original = value;
+    const Rect before(20, 10, 120, 30), editor(20, 50, 360, 160), after(20, 230, 120, 30);
+    const uint64_t editor_id = ui.impl->widget_id("textarea", editor, 0,
+        uint64_t(reinterpret_cast<uintptr_t>(&value)));
+    const uint64_t after_id = ui.impl->widget_id("button", after, aino::detail::hash_string("After"));
+    bool changed = false;
+    auto draw = [&]() {
+        ui.button("Before", before);
+        changed = ui.textarea(&value, editor);
+        ui.button("After", after);
+    };
+    auto tab = [&](bool reverse) {
+        ui.begin_frame(420, 300, 1.0f / 60.0f, 1);
+        ui.impl->input.key_pressed[aino::KEY_TAB] = true;
+        ui.impl->input.key_shift[aino::KEY_TAB] = reverse;
+        ui.impl->input.text_input = "\t";
+        draw();
+        ui.end_frame();
+    };
+    auto focus_is = [&](uint64_t id) { return ui.focused_id() == reinterpret_cast<void*>(uintptr_t(id)); };
+    d.idle(draw);
+    d.key(aino::KEY_TAB, draw);
+    tab(false);
+    check(focus_is(editor_id) && value == original && !changed,
+          "Tab enters textarea without inserting its text event");
+    d.type("\t", draw);
+    check(value == original && !changed, "Delayed Tab character does not indent textarea");
+    tab(false);
+    check(focus_is(after_id) && value == original && !changed,
+          "One Tab leaves textarea without changing text");
+    tab(true);
+    check(focus_is(editor_id) && value == original, "Shift+Tab returns to textarea without indenting");
+    ui.impl->sel_anchor = 0;
+    ui.impl->caret = 5;
+    d.type("\t", draw);
+    check(value == original && !changed && ui.impl->sel_anchor == 0 && ui.impl->caret == 5,
+          "Tab character preserves selection and caret");
+    check(!ui.impl->edit_stack.get_if(editor_id), "Tab navigation creates no undo entry");
+    ui.impl->get_clipboard_async = [](std::function<void(std::string)> complete) { complete("\tindent"); };
+    ui.begin_frame(420, 300, 1.0f / 60.0f, 1);
+    ui.impl->input.key_pressed['V'] = true;
+    ui.impl->input.key_ctrl['V'] = true;
+    draw();
+    ui.end_frame();
+    d.idle(draw);
+    check(value == "\tindent\nsecond", "Clipboard paste preserves Tab indentation");
+}
+
 static void test_grapheme_boundaries() {
     std::printf("[18] Unicode Grapheme Boundaries\n");
     const std::string text = "e\xCC\x81" "👨‍👩‍👧‍👦" "🇨🇳";
@@ -986,6 +1041,7 @@ int main() {
     test_keyboard_focus();
     test_sidebar_and_overlay_keyboard();
     test_grapheme_boundaries();
+    test_textarea_tab_navigation();
     std::printf("=== 通过 %d 项，失败 %d 项 ===\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }
