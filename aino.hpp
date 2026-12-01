@@ -52,7 +52,7 @@
 /**
  * @brief 完整版本的字符串字面量。
  */
-#define AINO_VERSION "0.5.5"
+#define AINO_VERSION "0.5.5-android.1"
 
 #include <cstdint>
 #include <cstddef>
