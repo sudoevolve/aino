@@ -6,7 +6,7 @@
 //
 //  六类公式走四条不同的绘图路径：
 //    1. 显函数 y = f(x)       按屏幕像素密度采样，连成折线
-//    2. 参数方程 / 极坐标      均匀采样参数 u，映射到平面后连折线
+//    2. 参数方程 / 极坐标      参数基线采样 + 屏幕误差驱动的局部细分
 //    3. 隐函数 F(x, y) = 0    marching squares（等值线追踪）
 //    4. 标量场 z = f(x, y)    热力图（颜色游程合并）+ 等高线
 //  第六类"自定义"支持手打公式 —— 文件里带一个表达式编译器（→ 字节码 → 求值）。
@@ -32,6 +32,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -134,6 +135,7 @@ struct Program {
     std::vector<Instr> code;
     bool ok = false;
     std::string error = "空表达式";
+    size_t error_offset = 0;
 };
 
 // 每个指令的栈效应（编译后校验栈深度，避免求值时越界）
@@ -220,8 +222,10 @@ struct Parser {
         out.code.push_back({op, imm});
     }
     bool fail(const char* m) {
-        if (err.empty())
+        if (err.empty()) {
             err = m;
+            out.error_offset = i;
+        }
         return false;
     }
 
@@ -465,6 +469,7 @@ inline bool compile(const std::string& src, Program& out) {
     out.code.clear();
     out.ok = false;
     out.error.clear();
+    out.error_offset = 0;
     if (src.size() > 16384) {
         out.error = "表达式过长（最多 16384 字节）";
         return false;
@@ -486,6 +491,7 @@ inline bool compile(const std::string& src, Program& out) {
             else if (src[k] == '=' && depth == 0) {
                 if (eq != std::string::npos) {
                     out.error = "等号只能写一个";
+                    out.error_offset = k;
                     return false;
                 }
                 eq = k;
@@ -493,7 +499,13 @@ inline bool compile(const std::string& src, Program& out) {
         }
         if (eq != std::string::npos) {
             const std::string both = "(" + src.substr(0, eq) + ")-(" + src.substr(eq + 1) + ")";
-            return compile(both, out);
+            const bool ok = compile(both, out);
+            if (!ok) {
+                const size_t pos = out.error_offset;
+                const size_t original = pos <= eq + 1 ? (pos ? pos - 1 : 0) : (pos < eq + 4 ? eq : pos - 3);
+                out.error_offset = std::min(src.size(), original);
+            }
+            return ok;
         }
     }
     Parser p(src, out);
@@ -1032,35 +1044,39 @@ struct View {
 // Liang-Barsky：把线段裁到矩形内。为什么必须裁：raster_line 的代价是
 // 整个包围盒，一条"从屏幕里飞到 1e6 外面"的线段会把整帧拖死。
 bool clip_seg(float& x0, float& y0, float& x1, float& y1, const Rect& r) {
-    float t0 = 0.0f, t1 = 1.0f;
-    const float dx = x1 - x0, dy = y1 - y0;
-    const float p[4] = {-dx, dx, -dy, dy};
-    const float q[4] = {x0 - r.x, r.right() - x0, y0 - r.y, r.bottom() - y0};
+    if (!std::isfinite(x0) || !std::isfinite(y0) || !std::isfinite(x1) || !std::isfinite(y1))
+        return false;
+    double t0 = 0, t1 = 1;
+    const double dx = double(x1) - x0, dy = double(y1) - y0;
+    const double p[4] = {-dx, dx, -dy, dy};
+    const double q[4] = {double(x0) - r.x, double(r.right()) - x0, double(y0) - r.y, double(r.bottom()) - y0};
     for (int i = 0; i < 4; ++i) {
-        if (std::fabs(p[i]) < 1e-9f) {
-            if (q[i] < 0.0f)
+        if (std::fabs(p[i]) < 1e-12) {
+            if (q[i] < 0)
                 return false;
         } else {
-            const float t = q[i] / p[i];
-            if (p[i] < 0.0f) {
+            const double t = q[i] / p[i];
+            if (p[i] < 0) {
                 if (t > t1)
                     return false;
-                if (t > t0)
-                    t0 = t;
+                t0 = std::max(t0, t);
             } else {
                 if (t < t0)
                     return false;
-                if (t < t1)
-                    t1 = t;
+                t1 = std::min(t1, t);
             }
         }
     }
-    const float nx0 = x0 + t0 * dx, ny0 = y0 + t0 * dy;
-    const float nx1 = x0 + t1 * dx, ny1 = y0 + t1 * dy;
-    x0 = nx0;
-    y0 = ny0;
-    x1 = nx1;
-    y1 = ny1;
+    const double nx0 = double(x0) + t0 * dx, ny0 = double(y0) + t0 * dy;
+    x1 = float(double(x0) + t1 * dx);
+    y1 = float(double(y0) + t1 * dy);
+    x0 = float(nx0);
+    y0 = float(ny0);
+    // 极大坐标相减会损失有效位；交点仍必须留在裁剪矩形，限制 CPU 光栅化的包围盒。
+    x0 = std::clamp(x0, r.x, r.right());
+    x1 = std::clamp(x1, r.x, r.right());
+    y0 = std::clamp(y0, r.y, r.bottom());
+    y1 = std::clamp(y1, r.y, r.bottom());
     return true;
 }
 
@@ -1146,6 +1162,8 @@ void marching(const Grid& g, float iso, const std::function<void(float, float, f
         for (int i = 0; i < g.nx; ++i) {
             const float a = g.at(i, j), b = g.at(i + 1, j);
             const float d = g.at(i, j + 1), cc = g.at(i + 1, j + 1);
+            if (!std::isfinite(a) || !std::isfinite(b) || !std::isfinite(cc) || !std::isfinite(d))
+                continue;
             const bool ia = a < iso, ib = b < iso, ic = cc < iso, id = d < iso;
             if (ia == ib && ib == ic && ic == id)
                 continue;
@@ -1155,25 +1173,25 @@ void marching(const Grid& g, float iso, const std::function<void(float, float, f
             const float gx = g.x0 + static_cast<float>(i) * g.step;
             const float gy = g.y0 + static_cast<float>(j) * g.step;
             if (ia != ib) {
-                const float t = (iso - a) / (b - a);
+                const float t = float((double(iso) - a) / (double(b) - a));
                 px[n] = gx + t * g.step;
                 py[n] = gy;
                 ++n;
             }
             if (ib != ic) {
-                const float t = (iso - b) / (cc - b);
+                const float t = float((double(iso) - b) / (double(cc) - b));
                 px[n] = gx + g.step;
                 py[n] = gy + t * g.step;
                 ++n;
             }
             if (id != ic) {
-                const float t = (iso - d) / (cc - d);
+                const float t = float((double(iso) - d) / (double(cc) - d));
                 px[n] = gx + t * g.step;
                 py[n] = gy + g.step;
                 ++n;
             }
             if (ia != id) {
-                const float t = (iso - a) / (d - a);
+                const float t = float((double(iso) - a) / (double(d) - a));
                 px[n] = gx;
                 py[n] = gy + t * g.step;
                 ++n;
@@ -1182,7 +1200,7 @@ void marching(const Grid& g, float iso, const std::function<void(float, float, f
             if (n == 2) {
                 emit(px[0], py[0], px[1], py[1]);
             } else if (n == 4) {
-                const float center = (a + b + cc + d) * 0.25f;
+                const double center = (double(a) + b + cc + d) * 0.25;
                 if (center < iso) {
                     emit(px[0], py[0], px[1], py[1]);
                     emit(px[2], py[2], px[3], py[3]);
@@ -1219,8 +1237,34 @@ struct App {
     std::string custom_hist[5];                  // 每个模式各自记着自己那份输入（切回来还在）
     std::string prog_for;                        // 当前字节码对应的源码
     std::string prog2_for;
+    int compiled_mode = -1;
     fx::Program prog;
     fx::Program prog2;
+    fx::Program valid_prog[5], valid_prog2[5];
+    std::string valid_source[5];
+    float domain_lo = 0, domain_hi = kTau;
+    bool edit_domain = false, auto_range = true;
+    float range_lo = -1, range_hi = 1;
+
+    void compile_draft() {
+        const bool mode_changed = compiled_mode != custom_mode;
+        if (mode_changed || prog_for != custom_src) {
+            prog_for = custom_src;
+            fx::compile(custom_src, prog);
+        }
+        if (custom_mode == 1 && (mode_changed || prog2_for != custom_src2)) {
+            prog2_for = custom_src2;
+            fx::compile(custom_src2, prog2);
+        }
+        compiled_mode = custom_mode;
+        if (prog.ok && (custom_mode != 1 || prog2.ok) &&
+            (mode_changed || valid_source[custom_mode] !=
+                                 (custom_mode == 1 ? custom_src + "; " + custom_src2 : custom_src))) {
+            valid_prog[custom_mode] = prog;
+            valid_prog2[custom_mode] = prog2;
+            valid_source[custom_mode] = custom_mode == 1 ? custom_src + "; " + custom_src2 : custom_src;
+        }
+    }
 
     // 各模式的默认公式。
     static const char* default_src(int m) {
@@ -1259,7 +1303,16 @@ const char* kCatNames[] = {"曲线  y = f(x)",     "参数方程",           "�
 
 struct PlotSamples {
     std::vector<aino::Vec2> points, derivative;
+    std::vector<float> parameters;
+    struct Segment {
+        aino::Vec2 a, b;
+        float level;
+    };
+    std::vector<Segment> contours;
     Grid grid;
+    float zmin = -1, zmax = 1;
+    bool has_values = false;
+    size_t contour_builds = 0;
 };
 
 struct Ctx {
@@ -1278,11 +1331,13 @@ struct Ctx {
     Color curve_c;
     PlotSamples& samples;
     bool resample = true;
+    bool auto_range = true;
+    float range_lo = -1, range_hi = 1;
 };
 
 struct PlotCache {
     PlotSamples samples;
-    std::array<float, 16> key{};
+    std::array<float, 19> key{};
     std::string formula;
     CurveFn curve = nullptr;
     ParamFn param = nullptr;
@@ -1291,9 +1346,25 @@ struct PlotCache {
     bool valid = false, custom = false;
 
     bool update(const Ctx& c) {
-        const std::array<float, 16> next = {
-            c.v.px.x, c.v.px.y, c.v.px.w, c.v.px.h, c.v.cx,   c.v.cy,   c.v.half_w,     c.v.half_h,
-            c.p[0],   c.p[1],   c.p[2],   c.t,      c.pre.u0, c.pre.u1, float(c.deriv), float(c.contour)};
+        const std::array<float, 19> next = {c.v.px.x,
+                                            c.v.px.y,
+                                            c.v.px.w,
+                                            c.v.px.h,
+                                            c.v.cx,
+                                            c.v.cy,
+                                            c.v.half_w,
+                                            c.v.half_h,
+                                            c.p[0],
+                                            c.p[1],
+                                            c.p[2],
+                                            c.t,
+                                            c.pre.u0,
+                                            c.pre.u1,
+                                            float(c.deriv),
+                                            float(c.contour),
+                                            float(c.auto_range),
+                                            c.range_lo,
+                                            c.range_hi};
         const bool changed = !valid || key != next || formula != c.pre.formula || mode != c.mode ||
                              custom != (c.prog != nullptr) || curve != c.pre.curve || param != c.pre.param ||
                              field != c.pre.field;
@@ -1402,93 +1473,122 @@ void draw_ticks(aino::Ui& ui, const View& v, const aino::Theme& th) {
     }
 }
 
+// 均匀基线降低漏采窄峰的概率；屏幕误差驱动局部细分，预算耗尽仍不连接未收敛的间断。
+template <class Evaluate>
+void sample_path(float lo, float hi, int count, Evaluate evaluate, std::vector<aino::Vec2>& points,
+                 std::vector<float>* parameters = nullptr) {
+    points.clear();
+    if (parameters)
+        parameters->clear();
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    auto append = [&](aino::Vec2 p, float u) {
+        points.push_back(p);
+        if (parameters)
+            parameters->push_back(u);
+    };
+    auto finite = [](aino::Vec2 p) {
+        return std::isfinite(p.x) && std::isfinite(p.y);
+    };
+    int budget = 24000;
+    auto split = [&](auto&& self, float u0, aino::Vec2 p0, float u1, aino::Vec2 p1, int depth) -> void {
+        if (--budget <= 0) {
+            append({nan, nan}, u1);
+            append(p1, u1);
+            return;
+        }
+        const float um = u0 + (u1 - u0) * .5f;
+        const auto pm = evaluate(um);
+        if (!finite(p0) && !finite(p1) && !finite(pm)) {
+            append({nan, nan}, u1);
+            return;
+        }
+        const bool valid = finite(p0) && finite(p1) && finite(pm);
+        const double ex = double(pm.x) - (double(p0.x) + p1.x) * .5;
+        const double ey = double(pm.y) - (double(p0.y) + p1.y) * .5;
+        const bool smooth = valid && ex * ex + ey * ey <= .36;
+        if (!smooth && depth < 9 && um != u0 && um != u1 && budget > 0) {
+            self(self, u0, p0, um, pm, depth + 1);
+            self(self, um, pm, u1, p1, depth + 1);
+        } else {
+            if (!smooth)
+                append({nan, nan}, um);
+            append(p1, u1);
+        }
+    };
+    auto prev = evaluate(lo);
+    append(prev, lo);
+    for (int i = 1; i <= count; ++i) {
+        const float u0 = float(double(lo) + (double(hi) - lo) * (i - 1) / count);
+        const float u1 = float(double(lo) + (double(hi) - lo) * i / count);
+        const auto next = evaluate(u1);
+        split(split, u0, prev, u1, next, 0);
+        prev = next;
+    }
+}
+
 void draw_curve(Ctx& c) {
-    aino::Ui& ui = c.ui;
     const View& v = c.v;
-    const Rect& px = v.px;
-    const int n = std::max(64, static_cast<int>(px.w * 1.4f));
-    auto& pts = c.samples.points;
+    const int n = std::max(64, int(v.px.w * 1.4f));
     if (c.resample) {
-        pts.clear();
-        pts.reserve(static_cast<size_t>(n) + 1);
-
-        // 按"屏幕像素"采样而不是按世界单位：这样无论缩放到哪一级，
-        // 曲线密度都是一致的（也不会有长线段把包围盒撑大）。
-        for (int i = 0; i <= n; ++i) {
-            const float x = v.wx(px.x + px.w * static_cast<float>(i) / static_cast<float>(n));
-            const float y = eval_curve(c, x);
-            pts.push_back(aino::Vec2(v.sx(x), v.sy(y)));
+        sample_path(
+            v.wx(v.px.x), v.wx(v.px.right()), n,
+            [&](float x) {
+                return aino::Vec2(v.sx(x), v.sy(eval_curve(c, x)));
+            },
+            c.samples.points);
+        c.samples.derivative.clear();
+        if (c.deriv) {
+            const float h = v.half_w / n;
+            sample_path(
+                v.wx(v.px.x), v.wx(v.px.right()), n,
+                [&](float x) {
+                    const double dy = double(eval_curve(c, x + h)) - eval_curve(c, x - h);
+                    return aino::Vec2(v.sx(x), v.sy(float(dy / (2 * h))));
+                },
+                c.samples.derivative);
         }
     }
+    polyline(c.ui, v.px, c.samples.points, c.curve_c.with_alpha(26), 6);
+    polyline(c.ui, v.px, c.samples.points, c.curve_c, 2.1f);
+    if (c.deriv)
+        polyline(c.ui, v.px, c.samples.derivative, c.dark ? Color::hex(0xFB923C) : Color::hex(0xEA580C),
+                 1.5f);
+}
 
-    // 光晕（宽、低 alpha）+ 实线：两次折线，视觉上"发光"但不糊
-    polyline(ui, px, pts, c.curve_c.with_alpha(26), 6.0f);
-
-    if (c.pre.kind == Kind::Curve && !c.prog && c.th.window_bg.luminance() < 0.5f) {
-        // 深色主题下给曲线一层更明显的辉光，看起来像发光的示波器
-        polyline(ui, px, pts, c.curve_c.with_alpha(40), 3.6f);
-    }
-    polyline(ui, px, pts, c.curve_c, 2.1f);
-
-    // 数值导数（只对显函数有意义）
-    if (c.deriv && c.mode == Kind::Curve) {
-        const Color dc = c.dark ? Color::hex(0xFB923C) : Color::hex(0xEA580C);
-        auto& d = c.samples.derivative;
-        if (c.resample) {
-            d.clear();
-            d.reserve(static_cast<size_t>(n) + 1);
-            const float h = v.half_w * 2.0f / static_cast<float>(n) * 0.5f;
-            for (int i = 0; i <= n; ++i) {
-                const float x = v.wx(px.x + px.w * static_cast<float>(i) / static_cast<float>(n));
-                const float y0 = eval_curve(c, x - h), y1 = eval_curve(c, x + h);
-                d.push_back(aino::Vec2(v.sx(x), v.sy((y1 - y0) / (2.0f * h))));
-            }
-        }
-        polyline(ui, px, d, dc.with_alpha(210), 1.5f);
-    }
+aino::Vec2 eval_param(const Ctx& c, float u) {
+    float x = 0, y = 0;
+    if (c.prog2) {
+        x = fx::eval(*c.prog, u, 0, c.t, c.p[0], c.p[1], c.p[2]);
+        y = fx::eval(*c.prog2, u, 0, c.t, c.p[0], c.p[1], c.p[2]);
+    } else
+        c.pre.param(u, c.p, c.t, x, y);
+    return {x, y};
 }
 
 void draw_parametric(Ctx& c) {
-    const View& v = c.v;
-    const Rect& px = v.px;
-    const int n = std::max(200, std::min(1800, static_cast<int>(px.w * 2.0f)));
-    auto& pts = c.samples.points;
-    if (c.resample) {
-        pts.clear();
-        pts.reserve(static_cast<size_t>(n) + 1);
-        for (int i = 0; i <= n; ++i) {
-            const float u = c.pre.u0 + (c.pre.u1 - c.pre.u0) * static_cast<float>(i) / static_cast<float>(n);
-            float x = 0.0f, y = 0.0f;
-            if (c.prog2) {
-                // 自定义参数方程：两行表达式各算一个坐标，变量是 u
-                x = fx::eval(*c.prog, u, 0.0f, c.t, c.p[0], c.p[1], c.p[2]);
-                y = fx::eval(*c.prog2, u, 0.0f, c.t, c.p[0], c.p[1], c.p[2]);
-            } else {
-                c.pre.param(u, c.p, c.t, x, y);
-            }
-            pts.push_back(aino::Vec2(v.sx(x), v.sy(y)));
-        }
-    }
-    polyline(c.ui, px, pts, c.curve_c.with_alpha(30), 6.0f);
-    polyline(c.ui, px, pts, c.curve_c, 2.1f);
+    if (c.resample)
+        sample_path(
+            c.pre.u0, c.pre.u1, std::clamp(int(c.v.px.w * 2), 200, 1800),
+            [&](float u) {
+                const auto p = eval_param(c, u);
+                return aino::Vec2(c.v.sx(p.x), c.v.sy(p.y));
+            },
+            c.samples.points, &c.samples.parameters);
+    polyline(c.ui, c.v.px, c.samples.points, c.curve_c.with_alpha(30), 6);
+    polyline(c.ui, c.v.px, c.samples.points, c.curve_c, 2.1f);
 }
 
 void draw_polar(Ctx& c) {
-    const View& v = c.v;
-    const Rect& px = v.px;
-    const int n = std::max(240, std::min(2000, static_cast<int>(px.w * 2.0f)));
-    auto& pts = c.samples.points;
-    if (c.resample) {
-        pts.clear();
-        pts.reserve(static_cast<size_t>(n) + 1);
-        for (int i = 0; i <= n; ++i) {
-            const float th = c.pre.u0 + (c.pre.u1 - c.pre.u0) * static_cast<float>(i) / static_cast<float>(n);
-            const float r = eval_r(c, th);
-            pts.push_back(aino::Vec2(v.sx(r * std::cos(th)), v.sy(r * std::sin(th))));
-        }
-    }
-    polyline(c.ui, px, pts, c.curve_c.with_alpha(30), 6.0f);
-    polyline(c.ui, px, pts, c.curve_c, 2.1f);
+    if (c.resample)
+        sample_path(
+            c.pre.u0, c.pre.u1, std::clamp(int(c.v.px.w * 2), 240, 2000),
+            [&](float u) {
+                const float r = eval_r(c, u);
+                return aino::Vec2(c.v.sx(r * std::cos(u)), c.v.sy(r * std::sin(u)));
+            },
+            c.samples.points, &c.samples.parameters);
+    polyline(c.ui, c.v.px, c.samples.points, c.curve_c.with_alpha(30), 6);
+    polyline(c.ui, c.v.px, c.samples.points, c.curve_c, 2.1f);
 }
 
 // 采样一张标量场网格（隐函数 / 场共用）
@@ -1506,174 +1606,197 @@ void sample_grid(const Ctx& c, float cell, Grid& g) {
         for (int i = 0; i <= g.nx; ++i) {
             const float x = c.v.wx(px.x + static_cast<float>(i) * cell);
             float val = eval_F(c, x, y);
-            if (!std::isfinite(val))
-                val = 1e9f; // 非有限值按正大值处理，避免交点插值产生 NaN
             g.v[static_cast<size_t>(j) * (g.nx + 1) + i] = val;
         }
     }
 }
 
+void cache_contours(PlotSamples& samples, float iso, float level) {
+    marching(samples.grid, iso, [&](float x0, float y0, float x1, float y1) {
+        samples.contours.push_back({{x0, y0}, {x1, y1}, level});
+    });
+}
+
 void draw_implicit(Ctx& c) {
-    if (c.resample)
-        sample_grid(c, 5.0f, c.samples.grid);
-    const Grid& g = c.samples.grid;
-    const Color halo = c.curve_c.with_alpha(24);
-    marching(g, 0.0f, [&](float x0, float y0, float x1, float y1) {
-        seg(c.ui, c.v.px, aino::Vec2(x0, y0), aino::Vec2(x1, y1), halo, 5.0f);
-    });
-    marching(g, 0.0f, [&](float x0, float y0, float x1, float y1) {
-        seg(c.ui, c.v.px, aino::Vec2(x0, y0), aino::Vec2(x1, y1), c.curve_c, 2.0f);
-    });
+    if (c.resample) {
+        sample_grid(c, 5, c.samples.grid);
+        c.samples.contours.clear();
+        cache_contours(c.samples, 0, .5f);
+        ++c.samples.contour_builds;
+    }
+    for (const auto& s : c.samples.contours)
+        seg(c.ui, c.v.px, s.a, s.b, c.curve_c.with_alpha(24), 5);
+    for (const auto& s : c.samples.contours)
+        seg(c.ui, c.v.px, s.a, s.b, c.curve_c, 2);
+}
+
+float field_fraction(float z, float lo, float hi) {
+    if (lo == hi)
+        return .5f;
+    return float(std::clamp((double(z) - lo) / (double(hi) - lo), 0.0, 1.0));
 }
 
 void draw_field(Ctx& c) {
-    aino::Ui& ui = c.ui;
-    const Rect& px = c.v.px;
-    if (c.resample)
-        sample_grid(c, c.contour ? 5.0f : 4.0f, c.samples.grid);
-    const Grid& g = c.samples.grid;
-
-    if (!c.contour) {
-        // 热力图：颜色量化到 96 级，再把同一行里同色的格子合成一条矩形。
-        // 逐格 fill_rect 是两万多画，合并后通常只剩两三千 —— 这是这个页面
-        // 能在 60fps 下拖动的主要原因之一。级数太少会出现明显的"色阶环"。
-        const int LV = 96;
-        auto level_of = [&](float z) {
-            return std::max(0, std::min(LV - 1, static_cast<int>((z + 1.0f) * 0.5f * LV)));
-        };
-        for (int j = 0; j < g.ny; ++j) {
-            int run_start = 0;
-            int run_lv = level_of(g.at(0, j));
-            for (int i = 1; i <= g.nx; ++i) {
-                const int lv = (i < g.nx) ? level_of(g.at(i, j)) : -999;
-                if (lv != run_lv) {
-                    if (run_lv >= 0) {
-                        const float x = px.x + static_cast<float>(run_start) * g.step;
-                        const float y = px.y + static_cast<float>(j) * g.step;
-                        const float w = static_cast<float>(i - run_start) * g.step + 0.7f;
-                        ui.fill_rect(Rect(x, y, w, g.step + 0.7f),
-                                     viridis((static_cast<float>(run_lv) + 0.5f) / static_cast<float>(LV)));
-                    }
-                    run_start = i;
-                    run_lv = lv;
-                }
+    auto& samples = c.samples;
+    if (c.resample) {
+        sample_grid(c, c.contour ? 5.0f : 4.0f, samples.grid);
+        samples.has_values = false;
+        float lo = 0, hi = 0;
+        for (float z : samples.grid.v) {
+            if (!std::isfinite(z))
+                continue;
+            if (!samples.has_values)
+                lo = hi = z;
+            else {
+                lo = std::min(lo, z);
+                hi = std::max(hi, z);
             }
+            samples.has_values = true;
         }
-    } else {
-        float zmin = 1e9f, zmax = -1e9f;
-        for (float z : g.v) {
-            zmin = std::min(zmin, z);
-            zmax = std::max(zmax, z);
-        }
-        zmin = std::max(zmin, -1.0f);
-        zmax = std::min(zmax, 1.0f);
-        if (zmax - zmin < 0.2f) {
-            zmin = -1.0f;
-            zmax = 1.0f;
-        }
-        const int levels = 11;
-        for (int k = 1; k < levels; ++k) {
-            const float t = static_cast<float>(k) / static_cast<float>(levels);
-            const float iso = zmin + (zmax - zmin) * t;
-            const Color col = viridis(t);
-            marching(g, iso, [&](float x0, float y0, float x1, float y1) {
-                seg(ui, px, aino::Vec2(x0, y0), aino::Vec2(x1, y1), col, 1.4f);
-            });
-        }
+        samples.zmin = c.auto_range ? lo : c.range_lo;
+        samples.zmax = c.auto_range ? hi : c.range_hi;
+        samples.contours.clear();
+        if (samples.has_values && samples.zmin < samples.zmax)
+            for (int k = 1; k < 11; ++k) {
+                const float t = float(k) / 11;
+                cache_contours(samples,
+                               float(double(samples.zmin) + (double(samples.zmax) - samples.zmin) * t), t);
+            }
+        ++samples.contour_builds;
     }
-}
-
-// 场模式的色标
-void draw_colorbar(aino::Ui& ui, const View& v, const aino::Theme& th) {
-    const Rect px = v.px;
-    const float bw = 96.0f, bh = 7.0f;
-    const Rect bar(px.x + 26.0f, px.bottom() - 22.0f, bw, bh);
-    ui.fill_rect(Rect(bar.x - 22.0f, bar.y - 6.0f, bw + 46.0f, bh + 12.0f), th.window_bg.with_alpha(228),
-                 5.0f);
-    ui.stroke_rect(Rect(bar.x - 22.0f, bar.y - 6.0f, bw + 46.0f, bh + 12.0f), th.separator.with_alpha(160), 5.0f,
-                   1.0f);
-    for (int i = 0; i < 32; ++i) {
-        const float t = (static_cast<float>(i) + 0.5f) / 32.0f;
-        ui.fill_rect(Rect(bar.x + bw * static_cast<float>(i) / 32.0f, bar.y, bw / 32.0f + 0.5f, bh),
-                     viridis(t));
-    }
-    ui.draw_text("-1", Rect(bar.x - 20.0f, bar.y - 2.0f, 17.0f, 11.0f), th.label2,
-                 Style().font(10.0f).right().middle());
-    ui.draw_text("+1", Rect(bar.right() + 4.0f, bar.y - 2.0f, 17.0f, 11.0f), th.label2,
-                 Style().font(10.0f).left().middle());
-}
-
-void draw_crosshair(Ctx& c) {
-    aino::Ui& ui = c.ui;
-    const View& v = c.v;
-    const Rect& px = v.px;
-    const aino::Input& in = ui.input();
-    if (!px.contains(in.mouse))
+    if (c.contour) {
+        for (const auto& s : samples.contours)
+            seg(c.ui, c.v.px, s.a, s.b, viridis(s.level), 1.4f);
         return;
+    }
+    const Grid& g = samples.grid;
+    // 四角均有效才绘制；量化前用 double 归一化并钳制，避免大数转 int 溢出。
+    auto level = [&](int i, int j) {
+        if (!std::isfinite(g.at(i, j)) || !std::isfinite(g.at(i + 1, j)) || !std::isfinite(g.at(i, j + 1)) ||
+            !std::isfinite(g.at(i + 1, j + 1)))
+            return -1;
+        return std::min(95, int(field_fraction(g.at(i, j), samples.zmin, samples.zmax) * 96));
+    };
+    for (int j = 0; j < g.ny; ++j) {
+        int start = 0, previous = level(0, j);
+        for (int i = 1; i <= g.nx; ++i) {
+            const int next = i == g.nx ? -2 : level(i, j);
+            if (next == previous)
+                continue;
+            if (previous >= 0)
+                c.ui.fill_rect(
+                    {g.x0 + start * g.step, g.y0 + j * g.step, (i - start) * g.step + .7f, g.step + .7f},
+                    viridis((previous + .5f) / 96));
+            start = i;
+            previous = next;
+        }
+    }
+}
 
-    const float mx = in.mouse.x, my = in.mouse.y;
-    const Color ch = c.dark ? Color::hex(0x9CA3AF) : Color::hex(0x71717A);
-    // 手画虚线：4px 实 / 4px 空。没有 dash 图元，就自己切段
-    for (float y = px.y; y < px.bottom(); y += 8.0f)
-        ui.draw_line(mx, y, mx, std::min(y + 4.0f, px.bottom()), ch.with_alpha(110), 1.0f);
-    for (float x = px.x; x < px.right(); x += 8.0f)
-        ui.draw_line(x, my, std::min(x + 4.0f, px.right()), my, ch.with_alpha(110), 1.0f);
+void draw_colorbar(Ctx& c) {
+    const auto& s = c.samples;
+    const Rect box(c.v.px.x + 10, c.v.px.bottom() - 44, 262, 34);
+    c.ui.fill_rect(box, c.th.window_bg.with_alpha(235), 6);
+    if (!s.has_values) {
+        c.ui.draw_text("当前视野无有效数值", box.inset(10, 0), c.th.label2, Style().font(11).middle());
+        return;
+    }
+    const Rect bar(box.x + 84, box.y + 14, 94, 7);
+    for (int i = 0; i < 32; ++i)
+        c.ui.fill_rect({bar.x + i * bar.w / 32, bar.y, bar.w / 32 + .5f, bar.h}, viridis((i + .5f) / 32));
+    c.ui.draw_text(fmt("%.4g", s.zmin), {box.x + 8, box.y, 70, 34}, c.th.label,
+                   Style().font(10).right().middle());
+    c.ui.draw_text(fmt("%.4g", s.zmax), {bar.right() + 6, box.y, 70, 34}, c.th.label,
+                   Style().font(10).left().middle());
+}
 
-    const float wxp = v.wx(mx), wyp = v.wy(my);
-    std::string info;
-    float dot_x = 0.0f, dot_y = 0.0f;
-    bool has_dot = false;
+struct Readout {
+    aino::Vec2 world;
+    std::string text;
+    bool dot = false;
+};
 
+Readout plot_readout(const Ctx& c, aino::Vec2 mouse) {
+    Readout r{{c.v.wx(mouse.x), c.v.wy(mouse.y)}, "", false};
     switch (c.mode) {
     case Kind::Curve: {
-        const float y = eval_curve(c, wxp);
-        if (std::isfinite(y)) {
-            dot_x = v.sx(wxp);
-            dot_y = v.sy(y);
-            has_dot = true;
-            info = fmt("x %+.3f    y %+.3f", wxp, y);
-        } else {
-            info = fmt("x %+.3f    y 无定义", wxp);
-        }
-        break;
-    }
-    case Kind::Polar: {
-        const float th = std::atan2(wyp, wxp);
-        float tt = th;
-        if (tt < 0.0f)
-            tt += kTau;
-        const float r = eval_r(c, tt);
-        info = fmt("θ %.3f    r %+.3f", tt, r);
+        const float y = eval_curve(c, r.world.x);
+        r.dot = std::isfinite(y);
+        r.text = r.dot ? fmt("x %+.4g   y %+.4g", r.world.x, y) : fmt("x %+.4g   y 无定义", r.world.x);
+        r.world.y = y;
         break;
     }
     case Kind::Param:
-        info = fmt("x %+.3f    y %+.3f", wxp, wyp);
-        break;
-    case Kind::Implicit: {
-        const float f = eval_F(c, wxp, wyp);
-        info = fmt("x %+.3f  y %+.3f   F %+.3f", wxp, wyp, f);
+    case Kind::Polar: {
+        double best = std::numeric_limits<double>::infinity();
+        float nearest = 0;
+        const auto& points = c.samples.points;
+        const auto& parameters = c.samples.parameters;
+        for (size_t i = 1; i < points.size() && i < parameters.size(); ++i) {
+            const auto a = points[i - 1], b = points[i];
+            if (!std::isfinite(a.x) || !std::isfinite(a.y) || !std::isfinite(b.x) || !std::isfinite(b.y))
+                continue;
+            const double dx = double(b.x) - a.x, dy = double(b.y) - a.y;
+            const double length = dx * dx + dy * dy;
+            const double t =
+                length > 0 ? std::clamp(((mouse.x - a.x) * dx + (mouse.y - a.y) * dy) / length, 0.0, 1.0) : 0;
+            const double ex = a.x + t * dx - mouse.x, ey = a.y + t * dy - mouse.y;
+            if (ex * ex + ey * ey < best) {
+                best = ex * ex + ey * ey;
+                nearest = float(double(parameters[i - 1]) + (double(parameters[i]) - parameters[i - 1]) * t);
+            }
+        }
+        if (!std::isfinite(best)) {
+            r.text = "当前视野无有效曲线";
+            break;
+        }
+        if (c.mode == Kind::Param) {
+            r.world = eval_param(c, nearest);
+            r.text = fmt("u %.5g   x %+.4g   y %+.4g", nearest, r.world.x, r.world.y);
+        } else {
+            const float radius = eval_r(c, nearest);
+            r.world = {radius * std::cos(nearest), radius * std::sin(nearest)};
+            r.text = fmt("θ %.5g   r %+.4g", nearest, radius);
+        }
+        r.dot = std::isfinite(r.world.x) && std::isfinite(r.world.y);
         break;
     }
-    case Kind::Field: {
-        const float z = eval_F(c, wxp, wyp);
-        info = fmt("x %+.3f  y %+.3f   z %+.3f", wxp, wyp, z);
+    default: {
+        const float z = eval_F(c, r.world.x, r.world.y);
+        r.text = fmt("x %+.4g  y %+.4g  %s ", r.world.x, r.world.y, c.mode == Kind::Field ? "z" : "F");
+        r.text += std::isfinite(z) ? fmt("%+.4g", z) : "无定义";
+        r.dot = std::isfinite(z);
         break;
     }
     }
+    return r;
+}
 
-    if (has_dot) {
-        // 先垫一层背景色，再画实心点：曲线正好穿过这里，不垫就看不出点在哪
-        ui.fill_circle(dot_x, dot_y, 5.2f, c.th.window_bg);
-        ui.fill_circle(dot_x, dot_y, 4.0f, c.curve_c.with_alpha(70));
-        ui.fill_circle(dot_x, dot_y, 2.8f, c.curve_c);
+void draw_readout(Ctx& c, const Readout& r, bool pinned) {
+    if (r.dot) {
+        const float x = c.v.sx(r.world.x), y = c.v.sy(r.world.y);
+        if (std::isfinite(x) && std::isfinite(y) && c.v.px.contains(x, y)) {
+            c.ui.fill_circle(x, y, 5.2f, c.th.window_bg);
+            c.ui.fill_circle(x, y, 3.2f, c.curve_c);
+        }
     }
+    const std::string text = (pinned ? "固定 · " : "") + r.text;
+    const float width = c.ui.text_width(text, 11) + 20;
+    const Rect chip(c.v.px.x + 10, c.v.px.y + (pinned ? 42 : 10), width, 24);
+    c.ui.fill_rect(chip, c.th.window_bg.with_alpha(235), 6);
+    c.ui.draw_text(text, chip.inset(10, 0), c.th.label, Style().font(11).left().middle());
+}
 
-    const float fs = 11.0f;
-    const float w = ui.text_width(info, fs) + 20.0f;
-    const Rect chip(px.x + 10.0f, px.y + 10.0f, std::max(140.0f, w), 24.0f);
-    ui.fill_rect(chip, c.th.window_bg.with_alpha(232), 6.0f);
-    ui.stroke_rect(chip, c.th.separator, 6.0f, 1.0f);
-    ui.draw_text(info, chip.inset(10.0f, 0.0f), c.th.label, Style().font(fs).left().middle());
+void draw_crosshair(Ctx& c) {
+    const auto mouse = c.ui.input().mouse;
+    if (!c.v.px.contains(mouse))
+        return;
+    const auto color = c.th.label3.with_alpha(110);
+    for (float y = c.v.px.y; y < c.v.px.bottom(); y += 8)
+        c.ui.draw_line(mouse.x, y, mouse.x, std::min(y + 4, c.v.px.bottom()), color, 1);
+    for (float x = c.v.px.x; x < c.v.px.right(); x += 8)
+        c.ui.draw_line(x, mouse.y, std::min(x + 4, c.v.px.right()), mouse.y, color, 1);
+    draw_readout(c, plot_readout(c, mouse), false);
 }
 
 void draw_legend(Ctx& c) {
@@ -1694,11 +1817,31 @@ void draw_legend(Ctx& c) {
 // =============================================================================
 //  七、界面
 // =============================================================================
+struct NumericEdit {
+    std::string draft;
+    float shown = std::numeric_limits<float>::quiet_NaN();
+    bool focused = false, invalid = false;
+};
+
+struct PlotReference {
+    std::string label;
+    Color color;
+    std::vector<aino::Vec2> points;
+    std::vector<PlotSamples::Segment> segments;
+};
+
 struct UiState {
     App app;
     PlotCache plot_cache;
     aino::Window* win = nullptr;
-    void* expression_focus[2] = {};
+    NumericEdit numbers[7];
+    std::vector<PlotReference> references;
+    bool save_reference = false, pinned = false;
+    aino::Vec2 pin, drag_start;
+    float drag_distance = 0;
+    std::string pin_text;
+    Color pin_color;
+    unsigned next_reference = 1;
     std::vector<Preset> presets; // 当前分类的公式
     int cached_cat = -1;
     int sidebar_cat = -1;
@@ -1709,6 +1852,9 @@ struct UiState {
     }
     // 切分类 / 切公式：视野复位，参数回到这个公式的默认值
     void reset_params() {
+        app.edit_domain = false;
+        for (auto& number : numbers)
+            number = {};
         app.p[0] = app.p[1] = app.p[2] = 0.0f;
         if (app.cat == kCustomCat) {
             app.p[0] = 1.0f;
@@ -1773,9 +1919,16 @@ void draw_sidebar(aino::Ui& ui, UiState& st, const aino::Theme& th) {
                                   "     log2 sqrt cbrt",
                                   "取整 floor ceil round",
                                   "     trunc frac sign",
-                                  "其它 min max pow mod",
-                                  "     hypot abs step",
-                                  "     clamp lerp smoothstep"};
+                                  "二参：atan2(y,x) pow(x,n)",
+                                  "min(a,b) max(a,b) hypot(x,y)",
+                                  "mod(x,n) step(edge,x)",
+                                  "三参：clamp(x,lo,hi)",
+                                  "lerp(a,b,t) smoothstep(a,b,x)",
+                                  "log(x)=ln(x)，角度用弧度",
+                                  "红色数字：非法或超出范围",
+                                  "数值 Enter / 离焦提交",
+                                  "单击图形固定读数",
+                                  "对照：最多三份视野快照"};
     const Rect footer(10, H - 98, SIDE - 20, 76);
     const Rect list(0.0f, list_y + 6.0f, SIDE, footer.y - 12 - (list_y + 6));
     float content_h = 20.0f;
@@ -1824,98 +1977,158 @@ void draw_sidebar(aino::Ui& ui, UiState& st, const aino::Theme& th) {
             st.win->set_theme(dark ? aino::Theme::dark() : aino::Theme::light());
     }
     // 状态行：动画开着是 60fps 连续重绘，关掉就回到"一帧都不画"
-    ui.draw_text(a.anim ? "正在播放 · 空格暂停" : "已暂停 · 空格播放",
-                 Rect(foot.x, foot.bottom() + 6, foot.w, 18), th.label2,
-                 Style().font(10.5f).left().middle());
+    ui.draw_text(a.anim ? "正在播放 · 图形中空格暂停" : "已暂停 · 图形中空格播放",
+                 Rect(foot.x, foot.bottom() + 6, foot.w, 18), th.label2, Style().font(10.5f).left().middle());
+}
+
+// 数字草稿只在 Enter / 离焦时提交；不合法的草稿保留并标红，绘图继续使用有效数值。
+bool numeric_input(aino::Ui& ui, NumericEdit& edit, float& value, const Rect& box, float lo, float hi) {
+    if (!edit.focused && edit.shown != value) {
+        edit.draft = fmt("%.7g", value);
+        edit.shown = value;
+        edit.invalid = false;
+    }
+    ui.input(&edit.draft, box, Style().font(11));
+    const auto id = ui.impl->widget_id("input", box, 0, uint64_t(reinterpret_cast<uintptr_t>(&edit.draft)));
+    const bool focused = ui.impl->focus_id == id;
+    char* end = nullptr;
+    const double parsed = std::strtod(edit.draft.c_str(), &end);
+    while (end && *end && std::isspace(static_cast<unsigned char>(*end)))
+        ++end;
+    const bool valid =
+        end != edit.draft.c_str() && end && !*end && std::isfinite(parsed) && parsed >= lo && parsed <= hi;
+    edit.invalid = !valid;
+    bool changed = false;
+    if ((focused && ui.input().key_pressed[aino::KEY_ENTER]) || (edit.focused && !focused)) {
+        if (valid) {
+            value = float(parsed);
+            edit.shown = value;
+            changed = true;
+        }
+    }
+    if (edit.invalid)
+        ui.stroke_rect(box, ui.theme().red, 5, 1);
+    edit.focused = focused;
+    return changed;
+}
+
+float controls_height(bool custom, Kind mode) {
+    return 166.0f + (custom ? (mode == Kind::Param ? 112.0f : 56.0f) : 0.0f) +
+           ((mode == Kind::Param || mode == Kind::Polar || mode == Kind::Field) ? 38.0f : 0.0f);
 }
 
 void draw_controls(aino::Ui& ui, UiState& st, const Rect& bar, const aino::Theme& th, Kind mode,
                    const Preset& pre) {
     App& a = st.app;
-    const bool custom = (a.cat == kCustomCat);
-    ui.panel(bar,
-             Style()
-                 .background(ui.theme().window_bg.luminance() < .5f ? ui.theme().card_bg : ui.theme().control_bg)
-                 .corner(12));
-
-    const Rect inner = bar.inset(16.0f, 14.0f);
+    const bool custom = a.cat == kCustomCat;
+    ui.panel(bar, Style().background(a.dark ? th.card_bg : th.control_bg).corner(12));
+    const Rect inner = bar.inset(16, 14);
     float y = inner.y;
-
     if (custom) {
-        // 每种模式给一句对症的示例 —— 光写 "支持表达式" 没人知道能写什么
-        auto input_row = [&](const char* tag, std::string* s, const char* hint) {
-            aino::Stack hb = ui.hbox(Rect(inner.x, y, inner.w, 36.0f), 10.0f);
-            ui.draw_text(tag, hb.next(52.0f), th.label2, Style().font(12.0f).left().middle());
-            const Rect input = hb.fill();
-            ui.input(s, input, Style().hint(hint));
-            if (ui.input().pressed[0] && input.contains(ui.input().mouse))
-                st.expression_focus[s == &a.custom_src ? 0 : 1] = ui.focused_id();
-            y += 36.0f + 10.0f;
+        auto input_row = [&](const char* label, std::string& source, int index, const char* hint) {
+            ui.draw_text(label, {inner.x, y, 52, 36}, th.label2, Style().font(12).left().middle());
+            const Rect box(inner.x + 62, y, inner.w - 62, 36);
+            ui.input(&source, box, Style().hint(hint));
+            auto& program = index ? a.prog2 : a.prog;
+            auto& compiled_for = index ? a.prog2_for : a.prog_for;
+            if (a.compiled_mode != a.custom_mode || compiled_for != source) {
+                fx::compile(source, program);
+                compiled_for = source;
+            }
+            std::string status =
+                program.ok ? "" : fmt("第 %zu 字节：", program.error_offset + 1) + program.error;
+            if (!program.ok && a.valid_prog[a.custom_mode].ok)
+                status += " · 保留有效图形";
+            ui.draw_text(status, {box.x, y + 37, box.w, 17}, th.red, Style().font(10.5f).left().middle());
+            y += 56;
         };
-        switch (a.custom_mode) {
-        case 0:
-            input_row("y =", &a.custom_src, "例如  sin(a*x) * exp(-0.2*x*x)");
-            break;
-        case 1:
-            input_row("x(u) =", &a.custom_src, "例如  cos(a*u) + cos(5*u)/5");
-            input_row("y(u) =", &a.custom_src2, "例如  sin(a*u) + sin(5*u)/5");
-            break;
-        case 2:
-            input_row("r =", &a.custom_src, "例如  1 + cos(a*x)    θ 就写 x（或 th）");
-            break;
-        case 3:
-            input_row("F =", &a.custom_src, "例如  x^2 + y^2 = 1（等号两侧都行）");
-            break;
-        default:
-            input_row("z =", &a.custom_src, "例如  sin(a*hypot(x,y))");
-            break;
-        }
+        if (mode == Kind::Param) {
+            input_row("x(u) =", a.custom_src, 0, "例如 cos(a*u)");
+            input_row("y(u) =", a.custom_src2, 1, "例如 sin(b*u)");
+        } else
+            input_row(mode == Kind::Curve      ? "y ="
+                      : mode == Kind::Polar    ? "r ="
+                      : mode == Kind::Implicit ? "F ="
+                                               : "z =",
+                      a.custom_src, 0, "输入表达式");
     }
-
-    // 参数滑杆：固定按 3 列切，切换公式时位置不变 —— 组件 id 由位置算，
-    // 位置不变状态就不会丢（见 docs/06 的 0.1 节）。
-    {
-        const Rect row(inner.x, y, inner.w, 34.0f);
-        const int n = custom ? 3 : static_cast<int>(pre.knobs.size());
-        if (n == 0) {
-            ui.draw_text("这个公式没有可调参数 —— 滚轮缩放、拖拽平移、双击复位",
-                         Rect(row.x, row.y, row.w, 34.0f), th.label2.with_alpha(210),
-                         Style().font(11.5f).left().middle());
-        }
-        // 每格限宽 300：窗口拉宽时滑杆不该拉到一米长，短滑杆更好瞄
-        const float gapw = 26.0f;
-        const float cellw = std::min((row.w - gapw * (n - 1)) / std::max(n, 1), 300.0f);
-        for (int i = 0; i < n; ++i) {
-            const Rect cell(row.x + static_cast<float>(i) * (cellw + gapw), row.y, cellw, row.h);
-            const std::string label = custom ? fmt("%c", 'a' + i) : pre.knobs[i].label;
-            const float lo = custom ? -3.0f : pre.knobs[i].lo;
-            const float hi = custom ? 3.0f : pre.knobs[i].hi;
-            ui.draw_text(label, Rect(cell.x, cell.y, cell.w - 44.0f, 14.0f), th.label2,
-                         Style().font(11.5f).left().top());
-            ui.draw_text(fmt("%+.2f", a.p[i]), Rect(cell.x, cell.y, cell.w, 14.0f), th.label,
-                         Style().font(11.5f).right().top());
-            ui.slider(&a.p[i], lo, hi, Rect(cell.x, cell.y + 17.0f, cell.w, 18.0f));
-        }
-        y += 34.0f + 10.0f;
+    if (custom)
+        a.compile_draft();
+    const int n = custom ? 3 : int(pre.knobs.size());
+    const float cellw = std::min(300.0f, (inner.w - 24 * (std::max(1, n) - 1)) / std::max(1, n));
+    for (int i = 0; i < n; ++i) {
+        const float x = inner.x + i * (cellw + 24);
+        const float lo = custom ? -3 : pre.knobs[i].lo, hi = custom ? 3 : pre.knobs[i].hi;
+        ui.draw_text(custom ? fmt("%c", 'a' + i) : pre.knobs[i].label, {x, y, cellw - 84, 28}, th.label2,
+                     Style().font(11.5f).left().middle());
+        numeric_input(ui, st.numbers[i], a.p[i], {x + cellw - 80, y, 80, 28}, lo, hi);
+        ui.slider(&a.p[i], lo, hi, {x, y + 33, cellw, 18});
     }
-
-    // 开关行
-    const Rect row(inner.x, inner.bottom() - 32.0f, inner.w, 32.0f);
-    ui.separator({inner.x, row.y - 6, inner.w, 1}, Style().background(th.separator.scaled_alpha(.65f)));
-    aino::Stack hb = ui.hbox(row, 8.0f);
-    ui.toggle_button("动画", &a.anim, hb.next(66.0f));
+    if (!n)
+        ui.draw_text("此公式无可调参数", {inner.x, y, inner.w, 28}, th.label2, Style().font(12).middle());
+    y += 64;
+    if (mode == Kind::Param || mode == Kind::Polar) {
+        if (!a.edit_domain) {
+            a.domain_lo = pre.u0;
+            a.domain_hi = pre.u1;
+        }
+        ui.draw_text(mode == Kind::Param ? "u 区间" : "θ 区间", {inner.x, y, 60, 28}, th.label2,
+                     Style().font(12).middle());
+        const bool l = numeric_input(ui, st.numbers[3], a.domain_lo, {inner.x + 62, y, 108, 28}, -100000,
+                                     std::nextafter(a.domain_hi, -std::numeric_limits<float>::infinity()));
+        const bool h =
+            numeric_input(ui, st.numbers[4], a.domain_hi, {inner.x + 198, y, 108, 28},
+                          std::nextafter(a.domain_lo, std::numeric_limits<float>::infinity()), 100000);
+        ui.draw_text("至", {inner.x + 174, y, 22, 28}, th.label2, Style().font(11).middle());
+        if (l || h)
+            a.edit_domain = true;
+        if (st.numbers[3].invalid || st.numbers[4].invalid)
+            ui.draw_text("请输入有效区间：起点 < 终点", {inner.x + 318, y, inner.w - 318, 28}, th.red,
+                         Style().font(11).middle());
+        y += 38;
+    } else if (mode == Kind::Field) {
+        ui.toggle_button("自动色域", &a.auto_range, {inner.x, y, 92, 28});
+        if (!a.auto_range) {
+            numeric_input(ui, st.numbers[5], a.range_lo, {inner.x + 104, y, 108, 28}, -3e38f,
+                          std::nextafter(a.range_hi, -std::numeric_limits<float>::infinity()));
+            numeric_input(ui, st.numbers[6], a.range_hi, {inner.x + 240, y, 108, 28},
+                          std::nextafter(a.range_lo, std::numeric_limits<float>::infinity()), 3e38f);
+            ui.draw_text("至", {inner.x + 216, y, 22, 28}, th.label2, Style().font(11).middle());
+            if (st.numbers[5].invalid || st.numbers[6].invalid)
+                ui.draw_text("请输入有效色域", {inner.x + 360, y, inner.w - 360, 28}, th.red,
+                             Style().font(11).middle());
+        } else
+            ui.draw_text("按当前视野的有效数值着色", {inner.x + 104, y, inner.w - 104, 28}, th.label2,
+                         Style().font(11).middle());
+        y += 38;
+    }
+    // 对照保存的是当前视野的几何快照，平移缩放时只变换坐标，不再求值。
+    if (ui.button("保存对照", {inner.x, y, 90, 32}, Style().outline()))
+        st.save_reference = true;
+    if (ui.button("撤销对照", {inner.x + 98, y, 90, 32}, Style().outline()) && !st.references.empty())
+        st.references.pop_back();
+    if (ui.button("清空对照", {inner.x + 196, y, 90, 32}, Style().outline()))
+        st.references.clear();
+    if (ui.button("取消固定", {inner.x + 294, y, 90, 32}, Style().outline()))
+        st.pinned = false;
+    ui.draw_text(fmt("%zu/3 快照", st.references.size()), {inner.x + 394, y, inner.w - 394, 32}, th.label2,
+                 Style().font(11).right().middle());
+    y += 42;
+    ui.separator({inner.x, y - 5, inner.w, 1});
+    aino::Stack hb = ui.hbox({inner.x, y, inner.w, 32}, 8);
+    ui.toggle_button("动画", &a.anim, hb.next(66));
     if (mode == Kind::Curve)
-        ui.toggle_button("导数 y'", &a.deriv, hb.next(82.0f));
+        ui.toggle_button("导数 y'", &a.deriv, hb.next(82));
     if (mode == Kind::Field)
-        ui.toggle_button("等高线", &a.contour, hb.next(80.0f));
+        ui.toggle_button("等高线", &a.contour, hb.next(80));
     if (custom) {
-        int nm = a.custom_mode;
-        if (ui.segmented({"曲线", "参数", "极坐标", "隐式", "标量场"}, &nm, hb.next(236.0f)))
-            a.switch_mode(nm);
+        int next = a.custom_mode;
+        if (ui.segmented({"曲线", "参数", "极坐标", "隐式", "标量场"}, &next, hb.next(236))) {
+            a.switch_mode(next);
+            a.edit_domain = false;
+        }
     }
-
-    const Rect rb(row.right() - 92.0f, row.y, 92.0f, 32.0f);
-    if (ui.button("复位视图", rb, Style().outline()))
+    if (ui.button("复位视图", {inner.right() - 92, y, 92, 32}, Style().outline()))
         st.reset_view();
 }
 
@@ -1945,17 +2158,8 @@ void draw_plot(aino::Ui& ui, UiState& st, const Rect& card, const aino::Theme& t
     if (field_mode || !(th.window_bg == th.card_bg))
         ui.fill_rect(px, th.window_bg);
 
-    // 自定义公式：源码变了就重编译（每帧只比一次字符串，开销可忽略）
-    if (custom) {
-        if (a.prog_for != a.custom_src) {
-            a.prog_for = a.custom_src;
-            fx::compile(a.custom_src, a.prog);
-        }
-        if (a.custom_mode == 1 && a.prog2_for != a.custom_src2) {
-            a.prog2_for = a.custom_src2;
-            fx::compile(a.custom_src2, a.prog2);
-        }
-    }
+    if (custom)
+        a.compile_draft();
 
     // 当前预设 / 模式
     const Preset* pre_p = nullptr;
@@ -1965,7 +2169,7 @@ void draw_plot(aino::Ui& ui, UiState& st, const Rect& card, const aino::Theme& t
         static const float kHalfOf[5] = {3.0f, 2.0f, 2.0f, 2.2f, 1.8f};
         const int m = std::max(0, std::min(4, a.custom_mode));
         custom_pre.name = "自定义公式";
-        custom_pre.formula = (m == 1) ? ("x = " + a.custom_src + "    y = " + a.custom_src2) : a.custom_src;
+        custom_pre.formula = a.valid_source[m];
         custom_pre.kind = kKindOf[m];
         custom_pre.half_h = kHalfOf[m];
         custom_pre.stretch = (m == 0) ? 2.4f : 0.0f;
@@ -1976,7 +2180,11 @@ void draw_plot(aino::Ui& ui, UiState& st, const Rect& card, const aino::Theme& t
         a.sel = std::max(0, std::min(static_cast<int>(st.presets.size()) - 1, a.sel));
         pre_p = &st.presets[a.sel];
     }
-    const Preset& pre = *pre_p;
+    Preset pre = *pre_p;
+    if (a.edit_domain && (pre.kind == Kind::Param || pre.kind == Kind::Polar)) {
+        pre.u0 = a.domain_lo;
+        pre.u1 = a.domain_hi;
+    }
 
     // 视野由「预设的默认半高 × 缩放」和「平移量」共同决定。
     // 等比例模式下 half_w 由视口宽高比推出（圆看起来才是圆）；
@@ -1993,54 +2201,82 @@ void draw_plot(aino::Ui& ui, UiState& st, const Rect& card, const aino::Theme& t
         return mv;
     };
 
-    // ---- 交互：滚轮缩放 / 拖拽平移 / 双击复位 ----
+    // 绘图区参与 Tab 顺序，快捷键只由绘图区焦点（或初始空焦点）处理。
     View v = make_view();
     const aino::Input& in = ui.input();
+    const uint64_t plot_id =
+        ui.impl->widget_id("function_plot", px, 0, uint64_t(reinterpret_cast<uintptr_t>(&st.plot_cache)));
+    const auto interaction = aino::detail::interact(ui.impl, plot_id, px, true);
     const bool inside = px.contains(in.mouse);
-    if (inside && std::fabs(in.wheel) > 0.001f) {
-        const float mx = in.mouse.x, my = in.mouse.y;
-        const float wx = v.wx(mx), wy = v.wy(my);
-        a.zoom = std::max(0.04f, std::min(40.0f, a.zoom * std::pow(0.88f, in.wheel)));
-        // 让光标下的那个世界点留在原处 —— 缩放才是"对着看的地方放大"
+    const bool plot_focus =
+        ui.impl->focus_id == plot_id && ui.impl->focus_scope_id == ui.impl->state_scope_id;
+    const bool accepts_keys =
+        (plot_focus || ui.focused_id() == nullptr) && !ui.impl->gate_blocked(ui.impl->seq, px.cx(), px.cy());
+    if (inside && interaction.hovered && std::fabs(in.wheel) > 0.001f) {
+        const float wx = v.wx(in.mouse.x), wy = v.wy(in.mouse.y);
+        a.zoom = std::clamp(a.zoom * std::pow(.88f, in.wheel), .04f, 40.0f);
         const View nv = make_view();
-        a.cx = wx - (mx - px.cx()) * (nv.half_w / (px.w * 0.5f));
-        a.cy = wy + (my - px.cy()) * (nv.half_h / (px.h * 0.5f));
+        a.cx = wx - (in.mouse.x - px.cx()) * (nv.half_w / (px.w * .5f));
+        a.cy = wy + (in.mouse.y - px.cy()) * (nv.half_h / (px.h * .5f));
     }
-    if (inside && in.pressed[0]) {
+    if (interaction.pressed) {
         a.dragging = true;
-        ui.set_focus(nullptr);
+        st.drag_start = in.mouse;
+        st.drag_distance = 0;
     }
+    if (a.dragging) {
+        st.drag_distance = std::max(st.drag_distance,
+                                    std::hypot(in.mouse.x - st.drag_start.x, in.mouse.y - st.drag_start.y));
+        if (st.drag_distance > 4) {
+            a.cx -= in.mouse_delta.x * (v.half_w / (px.w * .5f));
+            a.cy += in.mouse_delta.y * (v.half_h / (px.h * .5f));
+        }
+    }
+    const bool pin_click = interaction.clicked && in.released[0] && st.drag_distance <= 4 && !in.double_click;
     if (!in.down[0])
         a.dragging = false;
-    if (a.dragging) {
-        a.cx -= in.mouse_delta.x * (v.half_w / (px.w * 0.5f));
-        a.cy += in.mouse_delta.y * (v.half_h / (px.h * 0.5f));
-    }
-    if (in.double_click && inside)
+    if (in.double_click && inside && plot_focus)
         st.reset_view();
-    const void* focus = ui.focused_id();
-    const bool editing =
-        custom && focus && (focus == st.expression_focus[0] || focus == st.expression_focus[1]);
-    if (!editing && !in.super()) {
-        if (in.key_pressed[aino::KEY_SPACE] && !in.ctrl_of(aino::KEY_SPACE) && !in.alt_of(aino::KEY_SPACE))
-            a.anim = !a.anim;
-        if (in.key_pressed['R'] && !in.ctrl_of('R') && !in.alt_of('R'))
-            st.reset_view();
-    }
+    auto pressed = [&](int key) {
+        return accepts_keys && !in.super() && in.key_pressed[key] && !in.ctrl_of(key) && !in.alt_of(key);
+    };
+    if (pressed(aino::KEY_SPACE))
+        a.anim = !a.anim;
+    if (pressed('R'))
+        st.reset_view();
+    if (pressed(aino::KEY_LEFT))
+        a.cx -= v.half_w * .1f;
+    if (pressed(aino::KEY_RIGHT))
+        a.cx += v.half_w * .1f;
+    if (pressed(aino::KEY_UP))
+        a.cy += v.half_h * .1f;
+    if (pressed(aino::KEY_DOWN))
+        a.cy -= v.half_h * .1f;
+    // Windows / X11 的键码只映射字母数字；用文本事件接收符号键，兼容主键盘和小键盘。
+    auto typed = [&](char ch) {
+        return accepts_keys && !in.ctrl() && !in.alt() && !in.super() && !in.any_ctrl_key() &&
+               !in.any_alt_key() && in.text_input.find(ch) != std::string::npos;
+    };
+    if (typed('+') || typed('='))
+        a.zoom = std::max(.04f, a.zoom * .88f);
+    if (typed('-'))
+        a.zoom = std::min(40.0f, a.zoom / .88f);
+    if (pressed(aino::KEY_ESC))
+        st.pinned = false;
     if (a.dragging)
         ui.set_cursor(aino::Cursor::Hand);
 
     v = make_view(); // 交互改过 zoom / cx / cy，画之前重算一次
 
-    const bool ok1 = !custom || a.prog.ok;
-    const bool ok2 = !custom || a.custom_mode != 1 || a.prog2.ok;
+    const bool ok1 = !custom || a.valid_prog[a.custom_mode].ok;
+    const bool ok2 = !custom || a.custom_mode != 1 || a.valid_prog2[a.custom_mode].ok;
     Ctx c{ui,
           th,
           v,
           pre,
           pre.kind,
-          (custom && a.prog.ok) ? &a.prog : nullptr,
-          (custom && a.custom_mode == 1 && a.prog2.ok) ? &a.prog2 : nullptr,
+          (custom && ok1) ? &a.valid_prog[a.custom_mode] : nullptr,
+          (custom && a.custom_mode == 1 && ok2) ? &a.valid_prog2[a.custom_mode] : nullptr,
           a.p,
           a.t,
           dark,
@@ -2048,6 +2284,9 @@ void draw_plot(aino::Ui& ui, UiState& st, const Rect& card, const aino::Theme& t
           a.contour,
           dark ? Color::hex(0x60A5FA) : Color::hex(0x2563EB),
           st.plot_cache.samples};
+    c.auto_range = a.auto_range;
+    c.range_lo = a.range_lo;
+    c.range_hi = a.range_hi;
     if (pre.kind == Kind::Field)
         c.curve_c = dark ? Color::hex(0x34D399) : Color::hex(0x059669);
     if (ok1 && ok2)
@@ -2086,32 +2325,76 @@ void draw_plot(aino::Ui& ui, UiState& st, const Rect& card, const aino::Theme& t
     if (!is_field)
         draw_ticks(ui, v, th);
     draw_legend(c);
-    if (ok1 && ok2)
-        draw_crosshair(c);
-    if (is_field)
-        draw_colorbar(ui, v, th);
-    ui.pop_clip();
-    ui.stroke_rect(px, th.separator.scaled_alpha(.5f), 0.0f, 1.0f);
-
-    // 自定义公式的语法错误提示（参数方程两行分别报，指出是哪一行）
-    {
-        const char* bad = nullptr;
-        std::string msg;
-        if (custom && !a.prog.ok) {
-            bad = "表达式错误：";
-            msg = a.prog.error;
-        } else if (custom && a.custom_mode == 1 && !a.prog2.ok) {
-            bad = "y(u) 有错误：";
-            msg = a.prog2.error;
-        }
-        if (bad) {
-            const Rect box(px.x + 12.0f, px.y + 12.0f, std::min(360.0f, px.w - 24.0f), 34.0f);
-            ui.fill_rect(box, th.red.with_alpha(24), 6.0f);
-            ui.stroke_rect(box, th.red.with_alpha(90), 6.0f, 1.0f);
-            ui.draw_text(bad + msg, box.inset(10.0f, 0.0f), th.red,
-                         Style().font(12.0f).left().middle());
+    if (st.save_reference) {
+        st.save_reference = false;
+        if (ok1 && ok2 && st.references.size() < 3) {
+            static const Color colors[] = {Color::hex(0xD97706), Color::hex(0xA855F7), Color::hex(0xE11D48)};
+            PlotReference ref;
+            for (const auto& color : colors) {
+                const bool used =
+                    std::any_of(st.references.begin(), st.references.end(), [&](const PlotReference& r) {
+                        return r.color == color;
+                    });
+                if (!used) {
+                    ref.color = color;
+                    break;
+                }
+            }
+            ref.label = fmt("对照 %u · %s · a=%.3g", st.next_reference++, kind_note(pre.kind), a.p[0]);
+            for (const auto& point : c.samples.points)
+                if (pre.kind == Kind::Curve || pre.kind == Kind::Param || pre.kind == Kind::Polar)
+                    ref.points.push_back({v.wx(point.x), v.wy(point.y)});
+            if (pre.kind == Kind::Implicit || pre.kind == Kind::Field)
+                for (const auto& segment : c.samples.contours)
+                    ref.segments.push_back({{v.wx(segment.a.x), v.wy(segment.a.y)},
+                                            {v.wx(segment.b.x), v.wy(segment.b.y)},
+                                            segment.level});
+            st.references.push_back(std::move(ref));
         }
     }
+    int reference_row = 0;
+    for (const auto& ref : st.references) {
+        bool previous_valid = false;
+        aino::Vec2 previous;
+        for (const auto& point : ref.points) {
+            const aino::Vec2 screen(v.sx(point.x), v.sy(point.y));
+            const bool valid = std::isfinite(screen.x) && std::isfinite(screen.y);
+            if (valid && previous_valid)
+                seg(ui, px, previous, screen, ref.color, 1.5f);
+            previous = screen;
+            previous_valid = valid;
+        }
+        for (const auto& segment : ref.segments)
+            seg(ui, px, {v.sx(segment.a.x), v.sy(segment.a.y)}, {v.sx(segment.b.x), v.sy(segment.b.y)},
+                ref.color, 1.4f);
+        const float label_width = ui.text_width(ref.label, 10.5f) + 18;
+        const Rect label(px.right() - label_width - 8, px.bottom() - 26 - 24 * reference_row++, label_width,
+                         22);
+        ui.fill_rect(label, th.window_bg.with_alpha(235), 5);
+        ui.draw_text(ref.label, label.inset(9, 0), ref.color, Style().font(10.5f).middle());
+    }
+    if ((pin_click || pressed('P') || (plot_focus && pressed(aino::KEY_ENTER))) && ok1 && ok2) {
+        const auto r = plot_readout(c, inside ? in.mouse : aino::Vec2(px.cx(), px.cy()));
+        if (r.dot) {
+            st.pinned = true;
+            st.pin = r.world;
+            st.pin_text = r.text;
+            st.pin_color = c.curve_c;
+        }
+    }
+    if (st.pinned) {
+        const Color current = c.curve_c;
+        c.curve_c = st.pin_color;
+        draw_readout(c, {st.pin, st.pin_text, true}, true);
+        c.curve_c = current;
+    }
+    if (ok1 && ok2)
+        draw_crosshair(c);
+    if (is_field && ok1)
+        draw_colorbar(c);
+    ui.pop_clip();
+    ui.stroke_rect(px, plot_focus ? th.focus_ring : th.separator.scaled_alpha(.5f), 0,
+                   plot_focus ? 2.0f : 1.0f);
 }
 
 } // namespace
@@ -2298,12 +2581,16 @@ int main() {
         const float x = SIDE + 22.0f;
         const float w = W - SIDE - 44.0f;
         const bool custom = (a.cat == kCustomCat);
-        // 自定义区多一行表达式输入（36+10），参数方程再多一行
-        const float bar_h = 106.0f + (custom ? 46.0f : 0.0f) + (custom && a.custom_mode == 1 ? 46.0f : 0.0f);
+        // 控制卡片按表达式行数、错误提示和当前模式的数值设置计算高度。
+        const Kind layout_mode = custom ? static_cast<Kind>(a.custom_mode)
+                                        : (st.presets.empty() ? Kind::Curve : st.presets[a.sel].kind);
+        const float bar_h = controls_height(custom, layout_mode);
         const float gap = 12.0f;
 
         if (st.presets.empty() && !custom)
             st.refresh();
+        if (custom)
+            a.compile_draft();
         const Preset* pre = nullptr;
         if (!custom && !st.presets.empty()) {
             a.sel = std::max(0, std::min(static_cast<int>(st.presets.size()) - 1, a.sel));
@@ -2320,9 +2607,7 @@ int main() {
         ui.heading(title, Rect(hdr.x, hdr.y - 4.0f, hdr.w * 0.62f, 30.0f),
                    Style().font(26.0f).left().middle());
         const std::string formula =
-            custom
-                ? (a.custom_mode == 1 ? ("x = " + a.custom_src + "    y = " + a.custom_src2) : a.custom_src)
-                : pre->formula;
+            custom ? std::string("表达式见下方输入区 · Enter 提交数值") : pre->formula;
         const Color fcol = (!custom || a.prog.ok) ? (th.window_bg.luminance() < 0.5f ? Color::hex(0x60A5FA)
                                                                                       : Color::hex(0x2563EB))
                                                   : th.red;
@@ -2337,18 +2622,17 @@ int main() {
                      Style().font(13).left().middle());
         ui.muted_text(kind_note(mode), Rect(hdr.x, hdr.y + 30.0f, hdr.w, 20.0f),
                       Style().font(11.0f).right().middle());
-        ui.muted_text("拖拽平移 · 滚轮缩放 · 双击复位 · 空格暂停", Rect(hdr.x, hdr.y + 50.0f, hdr.w, 16.0f),
-                      Style().font(11.0f).right().middle());
+        ui.muted_text("图形焦点：方向键平移 · +/− 缩放 · R 复位 · 空格播放 · P 固定",
+                      Rect(hdr.x, hdr.y + 50.0f, hdr.w, 16.0f), Style().font(11.0f).right().middle());
 
         // ---- 绘图区 ----
-        draw_plot(ui, st, card, th);
-
         // ---- 控制条 ----
         Preset fallback;
         fallback.name = "自定义公式";
         fallback.kind = mode;
         fallback.half_h = 3.0f;
         draw_controls(ui, st, bar, th, mode, pre ? *pre : fallback);
+        draw_plot(ui, st, card, th);
     });
 
     return 0;

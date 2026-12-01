@@ -778,6 +778,75 @@ int main(int argc, char** argv) {
     expect(!updated.empty() && samples.front().y != updated.front().y,
            "custom source invalidates samples");
 
+    const auto valid_points = plot.plot_cache.samples.points;
+    plot.app.custom_src = "sin(";
+    f.frame(draw_plot_only);
+    expect(!plot.app.prog.ok && plot.plot_cache.valid, "invalid draft retains previous valid plot");
+    expect(plot.plot_cache.samples.points.size() == valid_points.size() &&
+               plot.plot_cache.samples.points.front().y == valid_points.front().y,
+           "invalid draft retains geometry");
+    plot.app.custom_src = "cos(x)";
+    f.frame(draw_plot_only);
+    plot.save_reference = true;
+    f.frame(draw_plot_only);
+    expect(plot.references.size() == 1 && !plot.references[0].points.empty(),
+           "reference stores world-space snapshot");
+    const auto reference_point = plot.references[0].points.front();
+    plot.app.p[0] += .5f;
+    f.frame(draw_plot_only);
+    expect(plot.references[0].points.front().x == reference_point.x &&
+               plot.references[0].points.front().y == reference_point.y,
+           "parameter edit preserves frozen reference");
+    for (int i = 0; i < 4; ++i) {
+        plot.save_reference = true;
+        f.frame(draw_plot_only);
+    }
+    expect(plot.references.size() == 3, "reference storage is bounded");
+
+    std::vector<aino::Vec2> discontinuous;
+    sample_path(
+        -1, 1, 127,
+        [](float x) {
+            return aino::Vec2(x, 100 / x);
+        },
+        discontinuous);
+    bool bridge = false;
+    for (size_t i = 1; i < discontinuous.size(); ++i)
+        if (std::isfinite(discontinuous[i - 1].y) && std::isfinite(discontinuous[i].y) &&
+            discontinuous[i - 1].x < 0 && discontinuous[i].x > 0)
+            bridge = true;
+    expect(!bridge, "adaptive sampling splits finite endpoints around a pole");
+    Grid undefined;
+    undefined.nx = undefined.ny = 1;
+    undefined.v = {-1, 1, std::numeric_limits<float>::quiet_NaN(), 1};
+    int segments = 0;
+    marching(undefined, 0, [&](float, float, float, float) {
+        ++segments;
+    });
+    expect(segments == 0, "undefined cells cannot create false contours");
+    expect(field_fraction(3e38f, -3e38f, 3e38f) == 1 && field_fraction(5, 5, 5) == .5f,
+           "field normalization handles extremes and constants");
+    fx::Program invalid_equation;
+    fx::compile("x = sin(", invalid_equation);
+    expect(!invalid_equation.ok && invalid_equation.error_offset <= 8,
+           "equation errors map into original source");
+
+    UiState paired;
+    paired.app.cat = kCustomCat;
+    paired.app.custom_mode = 1;
+    paired.app.custom_src = "cos(u)";
+    paired.app.custom_src2 = "sin(u)";
+    auto paired_plot = [&] {
+        draw_plot(f.ui, paired, card, f.ui.theme());
+    };
+    f.frame(paired_plot);
+    const auto pair_formula = paired.plot_cache.formula;
+    paired.app.custom_src = "2*cos(u)";
+    paired.app.custom_src2 = "sin(";
+    f.frame(paired_plot);
+    expect(paired.plot_cache.formula == pair_formula && paired.app.valid_prog[1].ok,
+           "invalid second coordinate preserves complete valid parameter pair");
+
     Preset placeholder;
     auto editor = [&] {
         draw_plot_only();
@@ -802,6 +871,46 @@ int main(int argc, char** argv) {
     expect(plot.app.zoom == 2, "released Ctrl still protects key combination");
     f.key(editor, 'R');
     expect(plot.app.zoom == 1, "R resets plot view");
+    const float center = plot.app.cx;
+    f.key(editor, aino::KEY_RIGHT);
+    expect(plot.app.cx > center, "plot focus accepts keyboard pan");
+    aino::Input zoom_out;
+    zoom_out.text_input = "-";
+    f.frame(editor, zoom_out);
+    expect(plot.app.zoom > 1, "plot focus accepts keyboard zoom");
+    f.key(editor, aino::KEY_TAB);
+    const bool animation = plot.app.anim;
+    f.key(editor, aino::KEY_SPACE);
+    expect(plot.app.anim == animation, "Tab-focused expression owns Space");
+    f.click(editor, 500, 200);
+    expect(plot.pinned && !plot.pin_text.empty(), "plot click pins readout");
+    const auto pin_text = plot.pin_text;
+    f.frame(editor, hover);
+    expect(plot.pin_text == pin_text, "hover preserves pinned readout");
+    f.key(editor, aino::KEY_ESC);
+    expect(!plot.pinned, "Escape clears pinned readout");
+    f.click(editor, 300, 602);
+    const bool focused_toggle = plot.app.anim;
+    f.key(editor, aino::KEY_SPACE);
+    expect(plot.app.anim != focused_toggle, "focused playback toggle activates exactly once");
+
+    NumericEdit number;
+    float precise = 1;
+    auto numeric = [&] {
+        numeric_input(f.ui, number, precise, {20, 20, 100, 28}, -3, 3);
+    };
+    f.frame(numeric);
+    f.click(numeric, 60, 34);
+    number.draft = "2.5";
+    f.key(numeric, aino::KEY_ENTER);
+    expect(precise == 2.5f, "numeric edit commits exact value on Enter");
+    number.draft = "5";
+    f.key(numeric, aino::KEY_ENTER);
+    expect(precise == 2.5f && number.invalid, "out-of-range numeric draft preserves valid parameter");
+    number.draft = "oops";
+    f.key(numeric, aino::KEY_ENTER);
+    expect(precise == 2.5f && number.invalid, "invalid numeric draft preserves valid parameter");
+
     for (int cat = 1; cat < kCustomCat; ++cat) {
         UiState cached;
         cached.app.cat = cat;
@@ -821,8 +930,18 @@ int main(int argc, char** argv) {
         f.frame(render);
         expect(evaluations > before + 64, "each plot mode populates samples");
         before = evaluations;
+        const auto contour_builds = cached.plot_cache.samples.contour_builds;
+        const auto contour_count = cached.plot_cache.samples.contours.size();
         f.frame(render, hover);
-        expect(evaluations <= before + 1, "each plot mode reuses samples on hover");
+        expect(evaluations <= before + 2, "each plot mode reuses samples on hover");
+        expect(cached.plot_cache.samples.contour_builds == contour_builds &&
+                   cached.plot_cache.samples.contours.size() == contour_count,
+               "hover reuses extracted contour segments");
+        if (preset.kind == Kind::Param) {
+            f.click(render, 500, 200);
+            expect(cached.pinned && cached.pin_text.find("u ") != std::string::npos,
+                   "parametric point readout includes nearest u");
+        }
         before = evaluations;
         cached.app.p[1] += 1;
         f.frame(render);
@@ -832,6 +951,12 @@ int main(int argc, char** argv) {
             cached.app.contour = true;
             f.frame(render);
             expect(evaluations > before + 64, "contour toggle refreshes grid resolution");
+            cached.app.auto_range = false;
+            cached.app.range_lo = -2;
+            cached.app.range_hi = 4;
+            f.frame(render);
+            expect(cached.plot_cache.samples.zmin == -2 && cached.plot_cache.samples.zmax == 4,
+                   "fixed color limits match cached field range");
         }
     }
 #endif
