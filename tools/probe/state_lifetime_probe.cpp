@@ -205,7 +205,10 @@ static void interaction_ownership() {
     }
     {
         auto other_page = ui.state_scope(802);
-        other_id = ui.impl->widget_id("button", box);
+        // 焦点必须位于该拥有者的浮层内，避免帧末的模态焦点约束将其移走。
+        const aino::Rect other_box{0, 50, 100, 24};
+        other_id = ui.impl->widget_id("button", other_box);
+        aino::detail::interact(ui.impl, other_id, other_box, true);
         aino::detail::grab_focus(ui.impl, other_id);
         ui.impl->ime_owner = true;
         ui.impl->ime_comp = "composition";
