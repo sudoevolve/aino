@@ -101,6 +101,12 @@ h1, h2, h3 { line-height: 1.13; letter-spacing: -.045em; margin: 0; }
 .showcase img { display: block; width: 100%; height: auto; border-radius: 9px; }
 .primitives-showcase { margin-top: 100px; }
 .caption { text-align: center; margin-top: 34px; }
+.project-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 24px; }
+.project-card { display: flex; flex-direction: column; padding: 30px; border-radius: 20px; background: var(--card); min-width: 0; }
+.project-category { color: var(--secondary); font-size: 12px; margin: 0 0 18px; }
+.project-card h3 { font-size: 27px; letter-spacing: -.025em; }
+.project-card > p:not(.project-category) { color: var(--secondary); font-size: 16px; margin: 20px 0 26px; }
+.project-card > a { align-self: flex-start; font-size: 15px; margin-top: auto; }
 .code-layout { display: grid; grid-template-columns: 1fr 1.15fr; align-items: center; gap: 65px; }
 .code-copy > p:not(.eyebrow) { color: var(--secondary); margin: 27px 0; }
 .code-copy .actions { gap: 18px; }
@@ -238,6 +244,8 @@ th { background: var(--code); font-weight: 600; }
   .showcase-copy { padding-left: 4px; padding-right: 4px; }
   .primitives-showcase { margin-top: 0; }
   .caption { font-size: 11px; }
+  .project-grid { grid-template-columns: 1fr; gap: 16px; }
+  .project-card { padding: 28px; }
   .code-copy > p:not(.eyebrow) { font-size: 16px; }
   .code-copy .note { font-size: 11px; }
   .code-window pre { font-size: 11px; padding: 22px 16px; }
