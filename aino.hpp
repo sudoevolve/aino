@@ -48,11 +48,11 @@
 /**
  * @brief 库的修订版本整数。
  */
-#define AINO_VERSION_PATCH 4
+#define AINO_VERSION_PATCH 5
 /**
  * @brief 完整版本的字符串字面量。
  */
-#define AINO_VERSION "0.5.4"
+#define AINO_VERSION "0.5.5"
 
 #include <cstdint>
 #include <cstddef>
