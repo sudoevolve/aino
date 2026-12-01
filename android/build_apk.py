@@ -8,7 +8,7 @@
 #    python3 android/build_apk.py --clean        # 先清空构建目录
 #
 #  依赖（均在 Android SDK 内，无需 Gradle/JAVA 项目）：
-#    NDK（clang 工具链 + native_app_glue）、build-tools（aapt2/zipalign/apksigner）、
+#    NDK（clang 工具链）、build-tools（aapt2/zipalign/apksigner）、
 #    platforms/android-35/android.jar、Java keytool（生成调试签名用）。
 # =============================================================================
 import argparse
@@ -54,7 +54,6 @@ if not NDK.exists():
     if not candidates:
         sys.exit("[build_apk] 找不到 NDK：请安装或设置 ANDROID_NDK_HOME")
     NDK = candidates[-1]
-GLUE = NDK / "sources/android/native_app_glue"
 PLATFORM_JAR = SDK / "platforms" / "android-35" / "android.jar"
 
 
@@ -74,7 +73,6 @@ def build_so() -> Path:
     """cmake + ninja 编出 libmain.so。"""
     ninja = sorted((SDK / "cmake").glob("*/bin/ninja"), reverse=True)
     run([cmake_binary(), "-G", "Ninja", "-S", APP_DIR, "-B", BUILD / "obj",
-         f"-DGLUE_DIR={GLUE}",
          f"-DCMAKE_TOOLCHAIN_FILE={NDK}/build/cmake/android.toolchain.cmake",
          f"-DANDROID_ABI={ABI}", "-DANDROID_PLATFORM=android-29",
          "-DCMAKE_BUILD_TYPE=Release",
@@ -147,6 +145,7 @@ def package_apk(so: Path, dex) -> None:
 
     keystore = Path.home() / ".android/debug.keystore"
     if not keystore.exists():
+        keystore.parent.mkdir(parents=True, exist_ok=True)
         keytool = os.environ.get("JAVA_HOME", "/usr/lib/jvm/java-21-openjdk-amd64")
         run([Path(keytool) / "bin/keytool", "-genkeypair",
              "-keystore", keystore, "-alias", "androiddebugkey",

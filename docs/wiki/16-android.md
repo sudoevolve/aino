@@ -77,7 +77,10 @@ UI 状态（输入框内容、滚动位置）原地保留。系统字体与输�
   想省电可以给 `render_scale` 一个小于 1 的值（如 0.667），
   由 SurfaceFlinger 放大到全屏 —— 像素数按平方下降，逻辑布局不变。
 - **DPI**：`AConfiguration` 的密度换算（160dpi = 1.0），高 DPI 屏自动放大。
-- **空闲 0% CPU**：事件驱动，没有动画就不出帧；`APP_CMD_PAUSE` 真的停帧。
+- **事件等待**：生命周期、触摸、后台 `wake()` 与 JNI 输入都接入同一 looper。
+  无待绘制内容或定时动画时阻塞等待事件，不做固定 16ms 轮询；暂停或 surface 收回期间停止绘制。
+- **资源交接**：系统销毁窗口、输入队列的回调等待应用线程停止使用资源后才返回。
+  Activity 销毁会等待应用线程退出；重新创建 Activity 使用新的上下文。
 - **文字**：系统的 `AFontMatcher` 按文字 run 选字体（中日韩回退由系统配置决定），
   再用 FreeType 光栅化。字形按 4MB 预算缓存。
 - **系统图标**：Android 没有 SF Symbols / Segoe Fluent Icons，库用平台无关图元
@@ -103,6 +106,10 @@ cfg.ime_java_class = "com.example.myapp.AinoImeView";
 这个类会往窗口里挂一个 1×1 的可聚焦 View，由它 serve `InputConnection`：
 提交文字（含拼音组字后的中文整串）经 JNI 回传，退格与回车退化成按键事件。
 原生侧用 `RegisterNatives` 动态绑定三个回调方法，因此**类名与包名都不写死在库里**。
+
+Java 模板提供 `attach/showIme/hideIme/detach(Activity)` 四个静态方法。
+JNI 从 UTF-16 转换为标准 UTF-8 后提交给应用，补充平面的汉字和 emoji 不会被存成 surrogate 字节序列。
+颜色 emoji 的绘制仍属于下方的已知限制。窗口结束时会释放编辑视图，旧 InputConnection 不再提交内容。
 
 不配置 `ime_java_class` 时：应用照常运行，只是没有软键盘。
 
@@ -140,6 +147,9 @@ python3 android/build_apk.py --launch   # 构建、安装并启动
 脚本不依赖 Gradle：cmake（NDK 工具链）→ aapt2 链资源 → ecj 编译 Java →
 d8 出 dex → zipalign → apksigner（调试签名用 `~/.android/debug.keystore`，
 没有则自动生成）。
+
+GitHub Actions 的 `Android / arm64 APK` 任务使用 NDK 26 构建 APK，并将产物上传为
+`aino-android-arm64`；该任务验证编译和打包，不替代设备上的生命周期与输入验证。
 
 离线环境可指定已解压的 FreeType 源码：
 
