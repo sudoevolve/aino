@@ -23,7 +23,7 @@ aino 以原生桌面体验和低空闲开销为目标。核心库集中在 `aino
   <tr>
     <td align="center"><strong>分组设置</strong><br><img src="screenshots/sidebar-settings.png" alt="分组设置" width="300"></td>
     <td align="center"><strong>组件画廊</strong><br><img src="screenshots/gallery-overview.png" alt="组件画廊" width="300"></td>
-    <td align="center"><strong>按钮与输入控件</strong><br><img src="screenshots/gallery-button.png" alt="按钮与输入控件" width="300"></td>
+    <td align="center"><strong>卡片与设置列表</strong><br><img src="screenshots/gallery-button.png" alt="卡片与设置列表" width="300"></td>
   </tr>
   <tr>
     <td align="center"><strong>深色外观</strong><br><img src="screenshots/gallery-dark.png" alt="深色外观" width="300"></td>
@@ -133,6 +133,10 @@ Visual Studio 产物在 `build/Release/`，Ninja/Makefiles 通常在 `build/`。
 cmake --build build --config Release --target aino_primitives_demo
 ```
 
+只接入库可设置 `-DAINO_BUILD_EXAMPLES=OFF`，安装后通过 `find_package(aino 0.5.4 CONFIG REQUIRED)`
+与 `aino::aino` 使用；0.5.5 接受同一 0.5 系列中 0.5.4 起的兼容版本请求。
+完整接入与发布验收方法见[快速开始](docs/wiki/01-quickstart.md)。
+
 `win.run(frame_cb)` 管理主循环，窗口按需重绘；动画与后台数据更新方式见
 [快速开始](docs/wiki/01-quickstart.md)。
 
@@ -166,7 +170,7 @@ tools/                       构建、测试与性能检查
 CMakeLists.txt               示例构建配置
 ```
 
-日常开发只编译受影响目标；发布验收使用 `python tools/regress.py`，完整检查加 `--full`；
+日常开发只编译受影响目标；发布完整验收使用 `python tools/regress.py --full`，先运行 CTest 核心再补 Windows 专项检查；
 工具说明见 [开发工具](tools/README.md)。
 
 ## Docs

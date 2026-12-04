@@ -184,7 +184,58 @@ struct Buf {
     void reset() { std::fill(mem.begin(), mem.end(), uint8_t(0)); }
 };
 
+// Independent inverse mapping, with no production copy/scanline shortcuts.
+static void test_image_transform() {
+    Image image;
+    image.width = 1024; image.height = 32;
+    image.pixels.resize(size_t(image.width) * image.height * 4);
+    for (int y = 0; y < image.height; ++y) for (int x = 0; x < image.width; ++x) {
+        auto* p = image.pixels.data() + (size_t(y) * image.width + x) * 4;
+        p[0] = uint8_t((y & 1) ? 230 : 20);
+        p[1] = uint8_t(x / 4); p[2] = 70; p[3] = uint8_t((x / 32) & 1 ? 160 : 255);
+    }
+    for (float angle : {0.0f, .02f, -.02f}) for (float scale : {1.0f, 1.00005f}) {
+        Buf ref(1064, 80), actual(1064, 80);
+        Ui ui;
+        ui.impl->canvas = &actual.cv;
+        ui.begin_frame(1064, 80, .016f, 1);
+        Transform transform;
+        transform.rotate = angle; transform.scale = scale; transform.origin = {20.5f, 20.5f};
+        ui.push_transform(transform);
+        const auto matrix = ui.impl->xf;
+        const Rect box(20, 20, float(image.width), float(image.height));
+        ui.draw_image(image, box);
+        ui.pop_transform(); ui.end_frame();
+        const double det = double(matrix.a) * matrix.d - double(matrix.b) * matrix.c;
+        for (int y = 0; y < ref.cv.h; ++y) for (int x = 0; x < ref.cv.w; ++x) {
+            const double px = x + .5 - matrix.e, py = y + .5 - matrix.f;
+            const double u = (matrix.d * px - matrix.c * py) / det - box.x;
+            const double v = (matrix.a * py - matrix.b * px) / det - box.y;
+            if (u < 0 || u >= box.w || v < 0 || v >= box.h) continue;
+            const double fx = std::clamp(u - .5, 0.0, double(image.width - 1));
+            const double fy = std::clamp(v - .5, 0.0, double(image.height - 1));
+            const int sx = int(fx), sy = int(fy);
+            const double dx = fx - sx, dy = fy - sy;
+            double sum[4] = {};
+            for (int yy = 0; yy < 2; ++yy) for (int xx = 0; xx < 2; ++xx) {
+                const auto* p = image.pixels.data() + (size_t(std::min(sy + yy, image.height - 1))
+                    * image.width + std::min(sx + xx, image.width - 1)) * 4;
+                const double a = (xx ? dx : 1 - dx) * (yy ? dy : 1 - dy) * p[3];
+                sum[3] += a;
+                for (int c = 0; c < 3; ++c) sum[c] += a * p[c];
+            }
+            if (sum[3] > 0) ref.cv.blend(x, y, Color(uint8_t(sum[0] / sum[3] + .5),
+                uint8_t(sum[1] / sum[3] + .5), uint8_t(sum[2] / sum[3] + .5),
+                uint8_t(std::min(255.0, sum[3] + .5))), 1);
+        }
+        char tag[100];
+        std::snprintf(tag, sizeof(tag), "image rotation=%.3f scale=%.6f", angle, scale);
+        compare(tag, ref.cv, actual.cv, ref.cv.w, ref.cv.h);
+    }
+}
+
 int main() {
+    test_image_transform();
     const int W = 140, H = 90;
     Buf A(W, H), B(W, H);
     std::mt19937 rng(20261016u);

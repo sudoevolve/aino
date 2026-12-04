@@ -301,7 +301,43 @@ static void nested_scroll_ownership() {
     ui.release_state_scope(1102);
     check_count(ui, 0);
 }
+static void unicode_input_boundaries() {
+    using namespace aino;
+    struct Case { std::string bytes; std::vector<uint32_t> expected; };
+    const Case cases[] = {
+        {std::string("\xC2", 1), {0xfffd}},
+        {std::string("\xE2\x82", 2), {0xfffd}},
+        {std::string("\xF0\x9F\x91", 3), {0xfffd}},
+        {std::string("\xC0\x80", 2), {0xfffd, 0xfffd}},
+        {std::string("\xED\xA0\x80", 3), {0xfffd, 0xfffd, 0xfffd}},
+        {std::string("\xF4\x90\x80\x80", 4), {0xfffd, 0xfffd, 0xfffd, 0xfffd}},
+        {std::string("\xE2" "A", 2), {0xfffd, 'A'}},
+        {std::string("a\0b", 3), {'a', 0, 'b'}},
+        {std::string("\xF4\x8F\xBF\xBF", 4), {0x10ffff}},
+    };
+    for (const auto& c : cases) {
+        check(utf8_codepoints(c.bytes) == c.expected, "malformed UTF-8 uses bounded maximal-prefix replacement");
+        check(utf8_count(c.bytes) == int(c.expected.size()), "UTF-8 count agrees with decoding");
+        for (size_t i = 0; i < c.bytes.size();) {
+            uint32_t cp;
+            const int consumed = detail::utf8_decode_n(c.bytes.data() + i, c.bytes.size() - i, &cp);
+            check(consumed > 0 && size_t(consumed) <= c.bytes.size() - i, "decoder never advances beyond available input");
+            i += size_t(consumed);
+        }
+    }
+    std::string indicators;
+    for (int i = 0; i < 20001; ++i) indicators += "\xF0\x9F\x87\xA6";
+    const detail::GraphemeMap map(indicators);
+    check(map.count() == 10001 && map.byte_offset(10000) == 80000,
+          "long odd regional-indicator run keeps pair boundaries");
+    check(detail::GraphemeMap("e\xCC\x81" "👨‍👩‍👧‍👦" "🇨🇳").count() == 3,
+          "linear segmentation preserves combining, ZWJ and flag units");
+    check(utf8_from_codepoints({0xd800, 0x110000}) == "\xEF\xBF\xBD\xEF\xBF\xBD",
+          "encoding never emits surrogate or out-of-range scalars");
+}
+
 int main() {
+    unicode_input_boundaries();
     hidden_is_not_destroyed();
     changing_owners();
     compact_live_nodes();

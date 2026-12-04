@@ -16,7 +16,8 @@ Windows 离屏夹具直接构造输入，不能替代系统输入法、剪贴板
 | 剪贴板 | Unicode 系统读写与成功返回已实现；跨应用另验 | TARGETS/UTF8/TEXT、SelectionRequest 与 INCR 已实现；待原生互通验证 | NSPasteboard UTF-8 读写已实现；待原生互通验证 |
 | 键盘和编辑 | 选区、快捷键和历史隔离已有探针；系统输入另验 | 键值、修饰键和 XIM 路径存在；待原生输入法验证 | 控制键、修饰键、Unicode、IME client 已实现；surrounding text 能力仍有限，待原生验证 |
 | 调整窗口、DPI 和失焦 | 已有事件与缓存更新路径；真实多显示器另验 | 尺寸变化后立即出帧、窗口背景跟随页面底色并应答 `_NET_WM_SYNC_REQUEST`；XSettings 和 XIM 焦点已实现；待桌面验证 | backing scale、尺寸、失焦和 Retina 缓冲已实现；待原生验证 |
-| 通用键盘焦点及无障碍 | 尚无通用 Tab/Shift-Tab 遍历、按钮键盘激活和系统无障碍桥接 | 同左，且需配合原生输入验证 | 同左，且需补齐键盘后端 |
+| 通用键盘焦点 | Tab/Shift-Tab、Enter/Space 激活、菜单导航；slider/分割器方向键及 Home/End 已实现 | 共享控件逻辑；X11 首按/重复计数分别记录，待原生验证 | 共享控件逻辑和原生键盘映射已实现，待原生验证 |
+| 系统无障碍桥接 | 尚未实现 UIA；焦点表不等于语义树 | 尚未实现 AT-SPI | 尚未实现 macOS Accessibility |
 
 源码核对入口为 `aino.hpp` 的 `win_proc`、`Window::poll/run`、`x11_handle`、
 各平台 `Window::try_set_clipboard/request_clipboard` 及 `cocoa_*` 回调。

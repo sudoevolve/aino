@@ -4,17 +4,20 @@
 工具脚本按用途运行，避免将所有历史排障程序视为同一种测试。
 
 核心回归的统一入口为 `-DAINO_BUILD_TESTS=ON` 和 CTest，用法见 `docs/wiki/01-quickstart.md`。
-日常仅编译受影响目标；以下自动断言和网络探针在发布验收时运行。
+日常仅编译受影响目标；自动断言、回归和性能采样在发布验收时运行。
+`python tools/regress.py --full` 先配置、构建并运行完整 CTest 核心，再在 Windows 补充
+IME、窗口配置与画廊实窗检查；`--build-dir` / `--config` 指定候选产物，
+`--no-build` 使用该目录已有的测试和示例。Linux/macOS 完成 CTest 后退出，原生检查需要桌面环境。
 多编译单元链接探针需由 CMake 同时编译实现与调用者，不能作为单文件用 `cl_one.py` 构建。
 
 | 类别 | 入口 | 说明 |
 | --- | --- | --- |
 | 构建 | `build.py`、`cl_one.py`、`msvc_build.py`、`toolchain.py` | Windows 辅助入口；需自行安装编译器；`AINO_GXX` 可显式指定 g++ |
 | Wayland 协议 | `generate_wayland_protocols.py` | 从系统 XML 更新头文件内 ABI 与许可；只在升级协议时运行，普通构建不需要 |
-| 功能回归 | `regress.py`、`ci_smoke.cpp`、`ci_pixels.cpp` | Python 回归入口主要面向 Windows；CI 冒烟及像素程序适配各原生后端 |
+| 功能回归 | `regress.py --full`、CTest | CTest 是核心注册来源；Python 追加 Windows 专项检查，两个实窗脚本使用同一候选画廊 |
 | 布局/截图 | `verify_gallery.py`、`verify_render.py` | Windows 桌面及实际像素验证；不能用测量结果替代截图 |
 | 性能 | `perf_gallery.py`、`perf_bench.py` | 进程 CPU、内存和真实交互采样；测量口径见 `docs/wiki/10-performance.md` |
-| 专项探针 | `probe/` | 自动断言、复现和手工网络诊断并存；网络/GUI 探针需要相应环境 |
+| 专项探针 | `probe/` | 自动断言、历史复现和字体/IME 诊断并存；GUI 探针需要相应桌面环境 |
 | 合成等价性 | `probe/shadow_mask_probe.cpp`、`probe/icon_mask_probe.cpp` | 投影掩膜缓存（≤1 LSB）与图标整行合成（逐字节）的前后对照，已进 CTest |
 
 Python 脚本建议使用 Python 3.10+。进程采样额外安装 `python -m pip install -r tools/requirements.txt`；

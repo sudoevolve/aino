@@ -25,6 +25,11 @@ jobs:
         run: cmake -S . -B build/ci -DCMAKE_BUILD_TYPE=Release -DAINO_BUILD_TESTS=OFF
       - name: Compile examples
         run: cmake --build build/ci --config Release --parallel 2
+      - name: Install and compile a separate multi-translation-unit consumer
+        run: |
+          cmake --install build/ci --config Release --prefix "${{ github.workspace }}/build/install"
+          cmake -S tools/probe/package_consumer -B build/consumer -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="${{ github.workspace }}/build/install"
+          cmake --build build/consumer --config Release --parallel 2
 
   wayland:
     name: Linux / native Wayland
@@ -35,3 +40,8 @@ jobs:
         run: cmake -S . -B build/wayland -DCMAKE_BUILD_TYPE=Release -DAINO_WAYLAND=ON -DAINO_BUILD_TESTS=OFF
       - name: Compile native Wayland examples
         run: cmake --build build/wayland --parallel 2
+      - name: Install and compile native Wayland consumer
+        run: |
+          cmake --install build/wayland --prefix "${{ github.workspace }}/build/wayland-install"
+          cmake -S tools/probe/package_consumer -B build/wayland-consumer -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="${{ github.workspace }}/build/wayland-install"
+          cmake --build build/wayland-consumer --parallel 2

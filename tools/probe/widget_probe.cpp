@@ -521,6 +521,15 @@ static void test_otp() {
     d.type("4567890", draw);
     check(v.size() == 6, "超过格数被截断", "size=" + std::to_string(v.size()));
     check(v == "124567", "内容按顺序填入、多的丢掉", "v=" + v);
+    v.clear();
+    d.idle(draw);
+    ui.impl->get_clipboard_async = [](std::function<void(std::string)> callback) { callback("12a345678"); };
+    ui.begin_frame(360, 200, .016f, 1);
+    ui.impl->input.key_pressed['V'] = true;
+    ui.impl->input.key_ctrl['V'] = true;
+    draw(); ui.end_frame();
+    d.idle(draw);
+    check(v == "123456", "OTP clipboard paste filters digits and respects its length");
 }
 
 // ---------------------------------------------------------------- 6. Field
@@ -646,6 +655,11 @@ static void test_calendar() {
     d.click(prev_r.cx(), prev_r.cy(), draw);
     check(y == 2025 && m == 12, "1 月往前翻 → 上一年 12 月",
           std::to_string(y) + "-" + std::to_string(m));
+    const int old_y = y, old_m = m, old_day = day;
+    auto disabled = [&] { ui.calendar(&y, &m, &day, box, aino::Style().off()); };
+    d.click(next_r.cx(), next_r.cy(), disabled);
+    d.click(gx, gy, disabled);
+    check(y == old_y && m == old_m && day == old_day, "disabled calendar ignores navigation and date clicks");
 }
 
 // ---------------------------------------------------------------- 10. Popover
@@ -1019,6 +1033,31 @@ static void test_no_overflow() {
     outside_clean("empty_state 不越界");
 }
 
+static void test_combobox_unicode_and_viewport() {
+    Surface s(440, 340);
+    Harness h(&s);
+    Driver d{h.ui, 440, 340};
+    auto& ui = h.ui;
+    const Rect box(20, 20, 240, 36);
+    int selected = -1;
+    std::vector<std::string> items;
+    for (int i = 0; i < 40; ++i) items.push_back("value " + std::to_string(i));
+    auto draw = [&] { ui.combobox(items, &selected, box); };
+    d.click(70, 35, draw);
+    for (int i = 0; i < 39; ++i) d.key(aino::KEY_DOWN, draw);
+    const uint64_t id = ui.impl->widget_id("combobox", box);
+    check(ui.impl->flags[id * 131u + 2u] > 0, "combobox scrolls beyond the seventh row");
+    d.key(aino::KEY_ENTER, draw);
+    check(selected == 39, "combobox last visible keyboard choice retains the source index");
+    d.click(70, 35, draw);
+    d.type("a\xCC\x81" "b", draw);
+    const float after_cluster = 44 + ui.text_width("a\xCC\x81", ui.theme().font_size, 400);
+    d.click(after_cluster, 75, draw);
+    d.type("X", draw);
+    check(ui.impl->strings[id] == "a\xCC\x81" "Xb", "combobox mouse caret converts codepoints to grapheme units");
+    d.key(aino::KEY_ESC, draw);
+}
+
 int main() {
     std::printf("== 复合组件行为断言 ==\n");
     test_toggle();
@@ -1044,6 +1083,7 @@ int main() {
     test_sidebar_and_overlay_keyboard();
     test_grapheme_boundaries();
     test_textarea_tab_navigation();
+    test_combobox_unicode_and_viewport();
     std::printf("=== 通过 %d 项，失败 %d 项 ===\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

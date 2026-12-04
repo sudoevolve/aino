@@ -1,4 +1,4 @@
-﻿/**
+/**
  * @file aino.hpp
  * @brief 单头文件 C++17 桌面 UI：逻辑坐标、UTF-8 文本、CPU 光栅化与事件驱动窗口。
  * @note 恰好一个编译单元在包含前定义 AINO_IMPLEMENTATION，其余编译单元直接包含。
@@ -64,9 +64,7 @@
 #include <utility>
 #include <string>
 #include <vector>
-#include <map>
 #include <functional>
-#include <unordered_set>
 
 // -----------------------------------------------------------------------------
 //  平台探测
@@ -3716,6 +3714,7 @@ int system_icon_worker_entry(int argc, char** argv);
 #  include <X11/cursorfont.h>   // XC_left_ptr / XC_hand2 ...
 #  include <X11/keysym.h>
 #  include <X11/Xatom.h>
+#  include <X11/XKBlib.h>
 #endif
 #if defined(AINO_PLATFORM_UNIX)
 #  include <unistd.h>
@@ -3776,6 +3775,8 @@ extern char** environ;
 #include <list>
 #include <limits>
 #include <unordered_map>
+#include <unordered_set>
+#include <map>
 #include <type_traits>
 #include <deque>
 #include <memory>
@@ -3870,22 +3871,24 @@ inline int utf8_decode_n(const char* s, size_t avail, uint32_t* out) {
     const uint8_t* p = reinterpret_cast<const uint8_t*>(s);
     if (avail == 0) { *out = 0; return 0; }
     if (p[0] < 0x80) { *out = p[0]; return 1; }
-    if ((p[0] & 0xE0) == 0xC0) {
-        *out = avail >= 2 ? (((p[0] & 0x1Fu) << 6) | (p[1] & 0x3Fu)) : 0xFFFD;
-        return 2;
+    *out = 0xFFFD;
+    const int length = p[0] >= 0xC2 && p[0] <= 0xDF ? 2
+                     : p[0] >= 0xE0 && p[0] <= 0xEF ? 3
+                     : p[0] >= 0xF0 && p[0] <= 0xF4 ? 4 : 0;
+    if (!length) return 1;
+    uint32_t cp = p[0] & (length == 2 ? 0x1Fu : length == 3 ? 0x0Fu : 0x07u);
+    for (int i = 1; i < length; ++i) {
+        // Consume the maximal valid prefix of an ill-formed sequence, never past avail.
+        if (size_t(i) >= avail || (p[i] & 0xC0u) != 0x80u) return i;
+        if (i == 1 && ((p[0] == 0xE0 && p[i] < 0xA0) || (p[0] == 0xED && p[i] >= 0xA0)
+            || (p[0] == 0xF0 && p[i] < 0x90) || (p[0] == 0xF4 && p[i] >= 0x90))) return 1;
+        cp = (cp << 6) | (p[i] & 0x3Fu);
     }
-    if ((p[0] & 0xF0) == 0xE0) {
-        *out = avail >= 3 ? (((p[0] & 0x0Fu) << 12) | ((p[1] & 0x3Fu) << 6) | (p[2] & 0x3Fu)) : 0xFFFD;
-        return 3;
-    }
-    if ((p[0] & 0xF8) == 0xF0) {
-        *out = avail >= 4 ? (((p[0] & 0x07u) << 18) | ((p[1] & 0x3Fu) << 12)
-                            | ((p[2] & 0x3Fu) << 6) | (p[3] & 0x3Fu)) : 0xFFFD;
-        return 4;
-    }
-    *out = 0xFFFD; return 1;
+    *out = cp;
+    return length;
 }
 inline int utf8_encode(uint32_t cp, char* out) {
+    if (cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) cp = 0xFFFD;
     if (cp < 0x80) { out[0] = char(cp); return 1; }
     if (cp < 0x800) { out[0] = char(0xC0 | (cp >> 6)); out[1] = char(0x80 | (cp & 0x3F)); return 2; }
     if (cp < 0x10000) {
@@ -3915,15 +3918,16 @@ inline std::vector<uint32_t> utf8_codepoints(const std::string& s) {
 }
 /**
  * @brief 将码点数组的指定片段编码为 UTF-8。
- * @param cps Unicode 标量值数组；调用方须排除 surrogate 和超出 U+10FFFF 的值。
- * @param from 起始码点下标，默认 0；不应超过数组长度。
- * @param count 编码数量，默认 SIZE_MAX 表示至末尾；有限值须保证 from+count 不溢出。
+ * @param cps Unicode 标量值数组；surrogate 和超出 U+10FFFF 的值替换为 U+FFFD。
+ * @param from 起始码点下标，默认 0；钳制到数组长度。
+ * @param count 编码数量，默认 SIZE_MAX 表示至末尾；超出剩余范围时截断。
  * @return 独立持有的 UTF-8 字符串，范围末端截到数组长度。
  */
 inline std::string utf8_from_codepoints(const std::vector<uint32_t>& cps, size_t from = 0, size_t count = SIZE_MAX) {
     std::string out;
     char buf[8];
-    size_t end = (count == SIZE_MAX) ? cps.size() : std::min(cps.size(), from + count);
+    from = std::min(from, cps.size());
+    const size_t end = from + std::min(count, cps.size() - from);
     for (size_t i = from; i < end; ++i) {
         int n = utf8_encode(cps[i], buf);
         out.append(buf, size_t(n));
@@ -3932,12 +3936,12 @@ inline std::string utf8_from_codepoints(const std::vector<uint32_t>& cps, size_t
 }
 // 码点计数：单遍扫描，**不分配**。老实现是 utf8_codepoints(s).size()，每调一次
 // 就要为整串分配一个 uint32 数组 —— 输入框/多行文本框每帧都调它，20 万字的文档
-// 每帧白分配 800 KB。前进步长只由首字节决定，与 utf8_codepoints 的计数完全一致。
+// 每帧白分配 800 KB。与 utf8_codepoints 共用解码规则，非法序列也保持相同计数。
 /**
  * @brief 不分配临时数组地统计 UTF-8 码点数。
  * @param s 有效 UTF-8 输入。
  * @return 码点数；不合并组合符号、emoji ZWJ 等字素。
- * @note 按首字节前进，不提供严格 UTF-8 验证；输入规模须能用 int 表示计数。
+ * @note 非法序列按替换字符计数；输入规模须能用 int 表示计数。
  */
 inline int utf8_count(const std::string& s) {
     const unsigned char* p = reinterpret_cast<const unsigned char*>(s.data());
@@ -3945,12 +3949,11 @@ inline int utf8_count(const std::string& s) {
     int count = 0;
     size_t i = 0;
     while (i < n) {
-        const unsigned char c = p[i];
-        size_t step = 1;
-        if ((c & 0xE0u) == 0xC0u) step = 2;
-        else if ((c & 0xF0u) == 0xE0u) step = 3;
-        else if ((c & 0xF8u) == 0xF0u) step = 4;
-        i += step;
+        if (p[i] < 0x80u) ++i;
+        else {
+            uint32_t cp;
+            i += size_t(utf8_decode_n(s.data() + i, n - i, &cp));
+        }
         ++count;
     }
     return count;
@@ -4071,6 +4074,9 @@ struct GraphemeMap {
             byte_offsets.push_back(byte);
         }
         boundaries.push_back(0);
+        size_t regional_run = !codepoints.empty() && unicode_grapheme_ri(codepoints[0]) ? 1 : 0;
+        size_t last_base = !codepoints.empty() && !unicode_grapheme_extend(codepoints[0]) ? 0 : SIZE_MAX;
+        bool previous_zwj_pictographic = false;
         for (size_t i = 1; i < codepoints.size(); ++i) {
             const uint32_t prev = codepoints[i - 1], cur = codepoints[i];
             bool split = true;
@@ -4084,21 +4090,19 @@ struct GraphemeMap {
             else if (unicode_grapheme_extend(cur) || cur == 0x200D || unicode_grapheme_spacing_mark(cur)) split = false;
             else if (unicode_grapheme_prepend(prev)) split = false;
             else if (prev == 0x200D && unicode_extended_pictographic(cur)) {
-                size_t j = i - 1;
-                while (j > 0 && unicode_grapheme_extend(codepoints[j - 1])) --j;
-                if (j > 0 && unicode_extended_pictographic(codepoints[j - 1])) split = false;
+                if (previous_zwj_pictographic) split = false;
             } else if (unicode_grapheme_ri(prev) && unicode_grapheme_ri(cur)) {
-                size_t count = 0, j = i;
-                while (j > 0 && unicode_grapheme_ri(codepoints[j - 1])) { ++count; --j; }
-                split = (count % 2u) == 0u;
+                split = (regional_run % 2u) == 0u;
             } else if (unicode_grapheme_virama(prev)) {
                 split = false;
             } else {
-                size_t j = i;
-                while (j > 0 && unicode_grapheme_extend(codepoints[j - 1])) --j;
-                if (j > 0 && unicode_grapheme_virama(codepoints[j - 1])) split = false;
+                if (last_base != SIZE_MAX && unicode_grapheme_virama(codepoints[last_base])) split = false;
             }
             if (split) boundaries.push_back(i);
+            previous_zwj_pictographic = cur == 0x200D && last_base != SIZE_MAX
+                && unicode_extended_pictographic(codepoints[last_base]);
+            if (!unicode_grapheme_extend(cur)) last_base = i;
+            regional_run = unicode_grapheme_ri(cur) ? regional_run + 1 : 0;
         }
         if (boundaries.back() != codepoints.size()) boundaries.push_back(codepoints.size());
     }
@@ -4197,6 +4201,7 @@ inline std::string font_family_from_file(const std::string& path) {
     std::FILE* f = std::fopen(path.c_str(), "rb");
 #endif
     if (!f) return std::string();
+    ScopeExit close_file([&] { std::fclose(f); });
     std::vector<uint8_t> buf;
     {
         std::fseek(f, 0, SEEK_END);
@@ -4208,7 +4213,6 @@ inline std::string font_family_from_file(const std::string& path) {
             if (std::fread(buf.data(), 1, size_t(n), f) != size_t(n)) buf.clear();
         }
     }
-    std::fclose(f);
     if (buf.size() < 12) return std::string();
 
     auto u16 = [&](size_t o) -> uint32_t {
@@ -7642,7 +7646,7 @@ void Ui::end_frame() {
     in.double_click = false;
     in.click_count = 0;
     in.text_input.clear();
-    for (int i = 0; i < KEY_COUNT; ++i) in.key_pressed[i] = false;
+    for (int i = 0; i < KEY_COUNT; ++i) { in.key_pressed[i] = false; in.key_repeat[i] = 0; }
     in.mouse_delta = Vec2(0, 0);
     in.mouse_prev = in.mouse;
     if (impl->paste && impl->paste->id != impl->focus_id) impl->paste.reset();
@@ -7806,6 +7810,12 @@ inline Interact interact(Ui::Impl* im, uint64_t id, const Rect& r, bool enabled,
     const Input& in = im->input;
     const uint64_t z = ++im->seq;      // 先取序号：它同时是"我在第几层"
     const Rect focus_box = im->clip_logic_on ? r.intersect(im->clip_logic_cur) : r;
+    if (!enabled || focus_box.empty()) {
+        if (im->active == id && im->active_scope_id == im->state_scope_id) im->active = 0;
+        if (im->focus_id == id && im->focus_scope_id == im->state_scope_id)
+            im->focus_target({});
+        return res;
+    }
     if (enabled && !focus_box.empty() && !im->clip_excludes(focus_box.cx(), focus_box.cy())
         && !im->gate_blocked(z, focus_box.cx(), focus_box.cy())
         && im->focus_target_ids.insert(id).second) {
@@ -8042,9 +8052,13 @@ void Ui::draw_image(const Image& image, const Rect& box) {
         const float fy_at = (ly_row - box.y) * v_scale * h_img - .5f;
         const float step_x = lx_dx * u_scale * w_img;
         const float step_y = ly_dy * v_scale * h_img;
-        if (std::fabs(step_x - 1.0f) < 1e-3f && std::fabs(step_y - 1.0f) < 1e-3f &&
-            std::fabs(fx_at - std::round(fx_at)) < 1e-2f &&
-            std::fabs(fy_at - std::round(fy_at)) < 1e-2f) {
+        // Copy only an axis-aligned, pixel-exact mapping. Small per-pixel errors
+        // accumulate across large images; a small rotation must retain its cross terms.
+        if (m.b == 0.0f && m.c == 0.0f &&
+            std::fabs(step_x - 1.0f) * float(image.width) < 1e-5f &&
+            std::fabs(step_y - 1.0f) * float(image.height) < 1e-5f &&
+            std::fabs(fx_at - std::round(fx_at)) < 1e-5f &&
+            std::fabs(fy_at - std::round(fy_at)) < 1e-5f) {
             const int sx_base = int(std::lround(fx_at)), sy_base = int(std::lround(fy_at));
             for (int y = y0; y < y1; ++y) {
                 const int sy = sy_base + (y - y0);
@@ -9204,6 +9218,107 @@ inline bool editor_focused(Ui::Impl* im, uint64_t id, bool enabled) {
     return true;
 }
 
+struct PopupChoice { int index = -1; bool dismissed = false; };
+inline uint64_t popup_item_id(uint64_t id, int index) {
+    return hash_combine(id, uint64_t(index) + 0x706f706974656dull);
+}
+
+// Frame-end popup hit testing uses window coordinates, outside a scroll parent's clip.
+struct PopupHitClip {
+    Ui::Impl* im;
+    Rect saved;
+    bool enabled;
+    PopupHitClip(Ui::Impl* impl, const Rect& viewport)
+        : im(impl), saved(impl->clip_logic_cur), enabled(impl->clip_logic_on) {
+        im->clip_logic_cur = viewport; im->clip_logic_on = true;
+    }
+    ~PopupHitClip() { im->clip_logic_cur = saved; im->clip_logic_on = enabled; }
+};
+
+// Only visible rows own frame data. Item IDs are independent of scrolling and
+// keyboard navigation always brings the focused row into the viewport.
+inline PopupChoice popup_choices(Ui& ui, uint64_t id, const Rect& anchor,
+                                 const std::vector<std::string>& items, float wanted_width,
+                                 float item_h, float fs, int selected, bool opened, uint64_t trigger_z,
+                                 const Rect* keep_open_area = nullptr) {
+    PopupChoice result;
+    if (items.empty()) return result;
+    auto* im = ui.impl;
+    const int count = int(items.size());
+    const float below = std::max(0.0f, ui.height() - anchor.bottom() - 8.0f);
+    const float above = std::max(0.0f, anchor.y - 8.0f);
+    const bool down = below >= item_h + 8.0f || below >= above;
+    const float available = std::max(down ? below : above, item_h + 8.0f);
+    const int rows = std::max(1, std::min(count, int((available - 8.0f) / item_h)));
+    const float h = float(rows) * item_h + 8.0f;
+    const float w = std::min(wanted_width, std::max(1.0f, ui.width() - 8.0f));
+    const Rect list(clampf(anchor.x, 4.0f, std::max(4.0f, ui.width() - w - 4.0f)),
+        clampf(down ? anchor.bottom() + 4.0f : anchor.y - h - 4.0f,
+               4.0f, std::max(4.0f, ui.height() - h - 4.0f)), w, h);
+    float& saved_hi = im->flags[hash_combine(id, 0x706f706869ull)];
+    float& saved_first = im->flags[hash_combine(id, 0x706f706f6666ull)];
+    int hi = clampi(int(saved_hi), 0, count - 1);
+    int first = clampi(int(saved_first), 0, std::max(0, count - rows));
+    const auto item_id = [id](int i) { return popup_item_id(id, i); };
+    if (opened) { hi = clampi(selected, 0, count - 1); grab_focus(im, item_id(hi)); }
+    bool item_focus = is_focused(im, item_id(hi));
+    // Tab can focus a different visible row without going through arrow navigation.
+    for (int i = first; i < first + rows; ++i) if (is_focused(im, item_id(i))) {
+        hi = i; item_focus = true; break;
+    }
+    const Input& keys = im->input;
+    const bool navigate = item_focus || is_focused(im, id);
+    bool follow = opened;
+    if (navigate && !opened) {
+        const int previous = hi;
+        hi = clampi(hi + keys.key_times(KEY_DOWN) - keys.key_times(KEY_UP), 0, count - 1);
+        if (keys.key_hit(KEY_HOME)) hi = 0;
+        if (keys.key_hit(KEY_END)) hi = count - 1;
+        if (keys.key_hit(KEY_PAGEDOWN)) hi = std::min(count - 1, hi + rows);
+        if (keys.key_hit(KEY_PAGEUP)) hi = std::max(0, hi - rows);
+        follow = hi != previous || keys.key_hit(KEY_HOME) || keys.key_hit(KEY_END);
+        if (follow) { grab_focus(im, item_id(hi)); if (im->request_repaint) im->request_repaint(); }
+    }
+    if (follow) first = clampi(first, std::max(0, hi - rows + 1), std::min(hi, count - rows));
+    if (list.contains(keys.mouse) && !im->gate_blocked(Ui::Impl::Z_FRAME_END, keys.mouse.x, keys.mouse.y)
+        && std::fabs(keys.wheel) > .001f) {
+        first = clampi(first - int(std::round(keys.wheel * 3.0f)), 0, count - rows);
+    }
+    saved_hi = float(hi); saved_first = float(first);
+    std::vector<std::string> visible;
+    std::vector<Rect> rects;
+    std::vector<uint64_t> ids;
+    std::vector<uint8_t> hover;
+    visible.reserve(size_t(rows)); rects.reserve(size_t(rows)); ids.reserve(size_t(rows));
+    {
+        Ui::Impl::SeqFrameEnd layer(im);
+        PopupHitClip clip(im, list);
+        for (int r = 0; r < rows; ++r) {
+            const int i = first + r;
+            const Rect row(list.x + 4, list.y + 4 + float(r) * item_h, list.w - 8, item_h);
+            const uint64_t target = item_id(i);
+            const auto hit = interact(im, target, row, true);
+            visible.push_back(items[size_t(i)]); rects.push_back(row); ids.push_back(target);
+            hover.push_back(uint8_t(hit.hovered || (item_focus && i == hi)));
+            if (hit.hovered) ui.set_cursor(Cursor::Arrow);
+            if (hit.clicked) result.index = i;
+        }
+    }
+    result.dismissed = keys.key_pressed[KEY_ESC]
+        || (!opened && (keys.pressed[0] || keys.pressed[1]) && !list.contains(keys.mouse)
+            && !anchor.contains(keys.mouse) && !(keep_open_area && keep_open_area->contains(keys.mouse)));
+    if (result.index < 0 && !result.dismissed) {
+        im->gate_claim(anchor, trigger_z);
+        if (keep_open_area) im->gate_claim(*keep_open_area, trigger_z);
+        im->gate_claim(list, Ui::Impl::Z_FRAME_END);
+        ui.deferred([&ui, list, visible = std::move(visible), rects = std::move(rects),
+                     ids = std::move(ids), hover = std::move(hover), selected, first, fs] {
+            paint_menu(ui, list, visible, rects, ids, hover, selected - first, selected >= 0, fs);
+        });
+    }
+    return result;
+}
+
 // -----------------------------------------------------------------------------
 //  文本编辑小工具（input 组件用）
 // -----------------------------------------------------------------------------
@@ -9270,6 +9385,38 @@ inline void word_span(const std::vector<uint32_t>& cps, int at, int* a, int* b) 
 }
 
 enum : uint64_t { EDIT_TYPE = 1, EDIT_DELETE = 2, EDIT_OTHER = 3 };
+
+// All mutation positions refer to the current model, including when several
+// commands arrive in one frame. Byte splices avoid rebuilding the whole codepoint array.
+struct EditSelection {
+    int first, last;
+    bool any() const { return last > first; }
+};
+inline EditSelection edit_selection(const std::string& text, int& caret, int& anchor, int& count) {
+    count = utf8_count(text);
+    caret = clampi(caret, 0, count);
+    if (anchor >= 0) anchor = clampi(anchor, 0, count);
+    return {anchor < 0 ? caret : std::min(caret, anchor),
+            anchor < 0 ? caret : std::max(caret, anchor)};
+}
+inline void edit_erase(std::string& text, int first, int last, int& caret, int& anchor) {
+    const int count = utf8_count(text);
+    first = clampi(first, 0, count);
+    last = clampi(last, first, count);
+    const size_t begin = utf8_byte_offset(text, first), end = utf8_byte_offset(text, last);
+    text.erase(begin, end - begin);
+    caret = first;
+    anchor = -1;
+}
+inline void edit_insert(std::string& text, const std::string& inserted, int& caret, int& anchor) {
+    int count;
+    const auto selection = edit_selection(text, caret, anchor, count);
+    const size_t first = utf8_byte_offset(text, selection.first), last = utf8_byte_offset(text, selection.last);
+    const std::string valid = utf8_from_codepoints(utf8_codepoints(inserted));
+    text.replace(first, last - first, valid);
+    caret = selection.first + utf8_count(valid);
+    anchor = -1;
+}
 
 // 压一份"改动前"的快照。连续同类输入（0.7s 内）合并成一步 —— 否则打 20 个字
 // 要按 20 次 Ctrl+Z 才能退掉一句话，这是编辑器最让人烦的细节之一。
@@ -10022,62 +10169,62 @@ bool Ui::input(std::string* value, const Rect& box, const Style& st) {
         const int caret0 = impl->caret, anchor0 = impl->sel_anchor;
         uint64_t edit_kind = detail::EDIT_OTHER;
 
-        int sel_from = impl->sel_anchor >= 0 ? std::min(impl->caret, impl->sel_anchor) : impl->caret;
-        int sel_to   = impl->sel_anchor >= 0 ? std::max(impl->caret, impl->sel_anchor) : impl->caret;
-        bool has_sel = sel_to > sel_from;
+        int sel_from = 0, sel_to = 0;
+        bool has_sel = false;
+        auto refresh_selection = [&] {
+            const auto selection = detail::edit_selection(*value, impl->caret, impl->sel_anchor, n_cp);
+            sel_from = selection.first; sel_to = selection.last; has_sel = selection.any();
+        };
+        refresh_selection();
 
         auto delete_selection = [&]() {
+            refresh_selection();
             if (!has_sel) return false;
-            std::vector<uint32_t> cps = utf8_codepoints(*value);
-            std::vector<uint32_t> keep;
-            keep.reserve(cps.size());
-            for (int i = 0; i < int(cps.size()); ++i)
-                if (i < sel_from || i >= sel_to) keep.push_back(cps[i]);
-            *value = utf8_from_codepoints(keep, 0, keep.size());
-            impl->caret = sel_from;
-            impl->sel_anchor = -1;
+            detail::edit_erase(*value, sel_from, sel_to, impl->caret, impl->sel_anchor);
+            refresh_selection();
             changed = true;
             return true;
         };
 
-        if (!undone && kin.key_hit(KEY_BACKSPACE)) {
+        for (int repeat = undone ? 0 : kin.key_times(KEY_BACKSPACE); repeat > 0; --repeat) {
+            refresh_selection();
             edit_kind = detail::EDIT_DELETE;
-            if (kin.ctrl_of(KEY_BACKSPACE) || kin.alt_of(KEY_BACKSPACE)) {
+            if ((kin.ctrl_of(KEY_BACKSPACE) || kin.alt_of(KEY_BACKSPACE) || kin.ctrl() || kin.alt()) && !has_sel) {
                 // Ctrl+Backspace：删到上一个词边界
                 const std::vector<uint32_t> cps = utf8_codepoints(*value);
                 const int to = impl->caret;
                 const int from = detail::word_left(cps, impl->caret);
                 if (has_sel || from < to) {
                     impl->sel_anchor = from;
-                    impl->caret = has_sel ? sel_to : to;
+                    impl->caret = to;
                     has_sel = true;
                     sel_from = from;
                     sel_to = impl->caret;
                     delete_selection();
                 }
             } else if (!delete_selection() && impl->caret > 0) {
-                std::vector<uint32_t> cps = utf8_codepoints(*value);
                 const int from = utf8_previous_grapheme(*value, impl->caret);
-                cps.erase(cps.begin() + from, cps.begin() + impl->caret);
-                *value = utf8_from_codepoints(cps, 0, cps.size());
-                impl->caret = from;
+                detail::edit_erase(*value, from, impl->caret, impl->caret, impl->sel_anchor);
                 changed = true;
             }
         }
-        if (!undone && kin.key_hit(KEY_DELETE)) {
+        for (int repeat = undone ? 0 : kin.key_times(KEY_DELETE); repeat > 0; --repeat) {
+            refresh_selection();
             edit_kind = detail::EDIT_DELETE;
             if (!delete_selection()) {
-                std::vector<uint32_t> cps = utf8_codepoints(*value);
-                const int to = utf8_next_grapheme(*value, impl->caret);
-                if (impl->caret < int(cps.size()) && to > impl->caret) {
-                    cps.erase(cps.begin() + impl->caret, cps.begin() + to);
-                    *value = utf8_from_codepoints(cps, 0, cps.size());
+                const int to = kin.ctrl_of(KEY_DELETE) || kin.alt_of(KEY_DELETE) || kin.ctrl() || kin.alt()
+                    ? detail::word_right(utf8_codepoints(*value), impl->caret)
+                    : utf8_next_grapheme(*value, impl->caret);
+                if (to > impl->caret) {
+                    detail::edit_erase(*value, impl->caret, to, impl->caret, impl->sel_anchor);
                     changed = true;
                 }
             }
         }
+        refresh_selection();
         // ←/→：Ctrl 按词跳，Shift 扩选
-        if (!undone && kin.key_hit(KEY_LEFT)) {
+        for (int repeat = undone ? 0 : kin.key_times(KEY_LEFT); repeat > 0; --repeat) {
+            refresh_selection();
             if (!kin.shift()) {
                 impl->caret = has_sel ? sel_from
                                       : (kin.ctrl_of(KEY_LEFT) ? detail::word_left(utf8_codepoints(*value), impl->caret)
@@ -10090,7 +10237,8 @@ bool Ui::input(std::string* value, const Rect& box, const Style& st) {
             }
             impl->caret_blink = 0.0f;
         }
-        if (!undone && kin.key_hit(KEY_RIGHT)) {
+        for (int repeat = undone ? 0 : kin.key_times(KEY_RIGHT); repeat > 0; --repeat) {
+            refresh_selection();
             if (!kin.shift()) {
                 impl->caret = has_sel ? sel_to
                                       : (kin.ctrl_of(KEY_RIGHT) ? detail::word_right(utf8_codepoints(*value), impl->caret)
@@ -10113,6 +10261,8 @@ bool Ui::input(std::string* value, const Rect& box, const Style& st) {
             else impl->sel_anchor = -1;
             impl->caret = n_cp;
         }
+
+        refresh_selection();
 
         // 剪贴板。三条纪律：
         //  · impl->set_clipboard 可能为空（Ui 脱离 Window 使用时没人绑），
@@ -10143,12 +10293,8 @@ bool Ui::input(std::string* value, const Rect& box, const Style& st) {
             // 会把选区直接抹掉，什么都没换来。
             if (!filtered.empty()) {
                 edit_kind = detail::EDIT_OTHER;
-                delete_selection();
-                std::vector<uint32_t> cps = utf8_codepoints(*value);
-                std::vector<uint32_t> ins = utf8_codepoints(filtered);
-                cps.insert(cps.begin() + impl->caret, ins.begin(), ins.end());
-                *value = utf8_from_codepoints(cps, 0, cps.size());
-                impl->caret += int(ins.size());
+                detail::edit_insert(*value, filtered, impl->caret, impl->sel_anchor);
+                refresh_selection();
                 changed = true;
             }
         }
@@ -10163,12 +10309,8 @@ bool Ui::input(std::string* value, const Rect& box, const Style& st) {
             for (unsigned char ch : kin.text_input) if (ch >= 32 && ch != 127) filtered.push_back(char(ch));
             if (!filtered.empty()) {
                 edit_kind = detail::EDIT_TYPE;
-                delete_selection();
-                std::vector<uint32_t> cps = utf8_codepoints(*value);
-                std::vector<uint32_t> ins = utf8_codepoints(filtered);
-                cps.insert(cps.begin() + impl->caret, ins.begin(), ins.end());
-                *value = utf8_from_codepoints(cps, 0, cps.size());
-                impl->caret += int(ins.size());
+                detail::edit_insert(*value, filtered, impl->caret, impl->sel_anchor);
+                refresh_selection();
                 impl->caret_blink = 0.0f;
                 changed = true;
             }
@@ -10451,7 +10593,7 @@ bool Ui::slider(float* value, float min_value, float max_value, const Rect& box,
     bool changed = false;
     float t = (max_value > min_value) ? detail::clampf((*value - min_value) / (max_value - min_value), 0.0f, 1.0f) : 0.0f;
 
-    if (impl->active == id && impl->input.down[0]) {
+    if (enabled && impl->active == id && impl->input.down[0]) {
         // 输入与绘制共用两端把手中心之间的轨道，点到可见端点就应得到 min/max。
         const float half = std::min(10.0f, box.w * 0.5f);
         float nt = detail::clampf((impl->input.mouse.x - box.x - half)
@@ -10459,6 +10601,19 @@ bool Ui::slider(float* value, float min_value, float max_value, const Rect& box,
         float nv = min_value + (max_value - min_value) * nt;
         if (std::fabs(nv - *value) > 1e-6f) { *value = nv; changed = true; }
         t = nt;
+    }
+
+    if (enabled && detail::is_focused(impl, id) && !impl->gate_blocked_here(box)
+        && !impl->input.ctrl() && !impl->input.alt() && !impl->input.super() && max_value > min_value) {
+        const Input& keys = impl->input;
+        float next = *value + (max_value - min_value) * (keys.shift() ? .1f : .01f)
+            * float(keys.key_times(KEY_RIGHT) + keys.key_times(KEY_UP)
+                    - keys.key_times(KEY_LEFT) - keys.key_times(KEY_DOWN));
+        if (keys.key_hit(KEY_HOME)) next = min_value;
+        if (keys.key_hit(KEY_END)) next = max_value;
+        next = detail::clampf(next, min_value, max_value);
+        if (next != *value) { *value = next; changed = true; repaint(); }
+        t = detail::clampf((*value - min_value) / (max_value - min_value), 0.0f, 1.0f);
     }
 
     // 滑杆轨道高 4px，把手为 20×16 胶囊；两端预留把手半宽。
@@ -10487,6 +10642,7 @@ bool Ui::slider(float* value, float min_value, float max_value, const Rect& box,
     fill_rect_s(knob_r_r, knob, kh * 0.5f, 0.0f);
     stroke_rect_s(knob_r_r, Color(0, 0, 0, 30), kh * 0.5f, 1.0f, 0.0f);
 
+    if (detail::is_focused(impl, id)) detail::paint_focus_ring(*this, knob_r_r, kh * .5f, th.focus_ring);
     if (in.pressed) detail::grab_focus(impl, id);
     return changed;
 }
@@ -10680,7 +10836,8 @@ bool Ui::select(const std::vector<std::string>& items, int* index, const Rect& b
 
     bool changed = false;
     bool opened_by_activation = false;
-    if (in.clicked || (!open && detail::is_focused(impl, id) && impl->input.key_hit(KEY_DOWN))) {
+    if (!enabled) { open = false; impl->flags[id] = 0.0f; }
+    if (in.clicked || (enabled && !open && detail::is_focused(impl, id) && impl->input.key_hit(KEY_DOWN))) {
         open = !open;
         opened_by_activation = open;
         impl->flags[id] = open ? 1.0f : 0.0f;
@@ -10719,93 +10876,16 @@ bool Ui::select(const std::vector<std::string>& items, int* index, const Rect& b
 
     if (detail::is_focused(impl, id)) detail::paint_focus_ring(*this, box, rad, th.focus_ring);
 
-    // --- 弹层 ---
     if (open) {
-        const float item_h = std::max(box.h, 24.0f);   // kit Menu/Height Medium = 24
-        const float list_h = item_h * float(items.size()) + 8.0f;
-        float ly = box.bottom() + 4.0f;
-        if (ly + list_h > height() - 4.0f) ly = std::max(4.0f, box.y - 4.0f - list_h);
-        Rect list(box.x, ly, box.w, list_h);
-
-        // 选择和返回值在本次调用内结算；帧末回调仅绘制，不持有调用方的局部指针。
-        const float pad = 4.0f;
-        std::vector<Rect>    rects(items.size());
-        std::vector<uint64_t> ids(items.size());
-        std::vector<uint8_t>  hov(items.size(), 0);
-        int clicked_index = -1;
-        {
-            Impl::SeqFrameEnd guard(impl);   // 视觉属于帧末层，序号也算帧末层
-            for (size_t i = 0; i < items.size(); ++i) {
-                rects[i] = Rect(list.x + pad, list.y + pad + item_h * float(i),
-                                list.w - pad * 2.0f, item_h);
-                ids[i] = impl->widget_id("select_item", rects[i], 0, st.identity ? id + i : 0);
-                detail::Interact ii = detail::interact(impl, ids[i], rects[i], true);
-                if (ii.hovered) { set_cursor(Cursor::Arrow); hov[i] = 1; }
-                if (ii.clicked) clicked_index = int(i);
-            }
-        }
-
-        const Input& kin = impl->input;
-        if (opened_by_activation) {
-            const int initial = detail::clampi(*index, 0, int(items.size()) - 1);
-            detail::grab_focus(impl, ids[size_t(initial)]);
-        }
-        float& keyboard_index = impl->flags[id * 53u + 3u];
-        int hi = detail::clampi(int(keyboard_index + 0.5f), 0, int(items.size()) - 1);
-        bool item_focused = false;
-        for (size_t i = 0; i < ids.size(); ++i) {
-            if (detail::is_focused(impl, ids[i])) { hi = int(i); item_focused = true; break; }
-        }
-        const bool trigger_focused = detail::is_focused(impl, id);
-        if (trigger_focused && kin.key_hit(KEY_DOWN) && !opened_by_activation) {
-            hi = detail::clampi(*index, 0, int(items.size()) - 1);
-            detail::grab_focus(impl, ids[size_t(hi)]);
-            item_focused = true;
-            repaint();
-        } else if (item_focused && kin.key_hit(KEY_DOWN) && !opened_by_activation) {
-            hi = std::min(hi + 1, int(items.size()) - 1);
-            detail::grab_focus(impl, ids[size_t(hi)]);
-            repaint();
-        } else if (item_focused && kin.key_hit(KEY_UP)) {
-            hi = std::max(hi - 1, 0);
-            detail::grab_focus(impl, ids[size_t(hi)]);
-            repaint();
-        }
-        keyboard_index = float(hi);
-        if (item_focused) hov[size_t(hi)] = 1;
-        const bool click_outside = (kin.pressed[0] || kin.pressed[1])
-                                && !list.contains(kin.mouse.x, kin.mouse.y)
-                                && !box.contains(kin.mouse.x, kin.mouse.y);
-
-        if (clicked_index >= 0) {
-            *index = clicked_index;
+        const auto choice = detail::popup_choices(*this, id, box, items, box.w,
+            std::max(box.h, 24.0f), fs, *index, opened_by_activation, z_first);
+        if (choice.index >= 0 || choice.dismissed) {
+            if (choice.index >= 0) { *index = choice.index; changed = true; }
             detail::grab_focus(impl, id);
             impl->flags[id] = 0.0f;
-            open = false;
-            changed = true;
             repaint();
-        } else if (click_outside) {
-            detail::grab_focus(impl, id);
-            impl->flags[id] = 0.0f;
-            open = false;
-            repaint();
-        }
-
-        // ---- 绘制：帧末，只画不判 ----
-        // 选中/点外部的那一帧不再画：状态已经变了，再画一遍旧弹层会多闪一帧。
-        // 同上：展开期间只有主体和下拉列表能接收点击。
-        // 触发器在普通层（它自己已经 interact 过），列表是帧末画的，层级取帧末基准。
-        if (clicked_index < 0 && !click_outside) {
-            impl->gate_claim(box, z_first);
-            impl->gate_claim(list, Impl::Z_FRAME_END);
-            const int sel_now = *index;
-            const std::vector<std::string> items_copy = items;
-            deferred([this, list, items_copy, rects, ids, hov, sel_now, fs]() {
-                detail::paint_menu(*this, list, items_copy, rects, ids, hov, sel_now, true, fs);
-            });
         }
     }
-
     return changed;
 }
 
@@ -11195,8 +11275,8 @@ bool Ui::textarea(std::string* value, const Rect& box, const Style& st) {
 
     float& tscroll = impl->flags[id * 89u + 1u];
     const float view_h   = std::max(box.h - pady * 2.0f, 1.0f);
-    const float need_h   = lh * float(lines.size());
-    const float max_off  = std::max(0.0f, need_h - view_h);
+    float need_h   = lh * float(lines.size());
+    float max_off  = std::max(0.0f, need_h - view_h);
     int   n_cp     = cp_base.back() + cps_n.back();
 
     if (max_off > 0.0f && in.hovered && std::fabs(impl->input.wheel) > 0.001f) {
@@ -11264,30 +11344,25 @@ bool Ui::textarea(std::string* value, const Rect& box, const Style& st) {
         const int caret0 = impl->caret, anchor0 = impl->sel_anchor;
         uint64_t edit_kind = detail::EDIT_OTHER;
 
-        int sel_from = impl->sel_anchor >= 0 ? std::min(impl->caret, impl->sel_anchor) : impl->caret;
-        int sel_to   = impl->sel_anchor >= 0 ? std::max(impl->caret, impl->sel_anchor) : impl->caret;
-        bool has_sel = sel_to > sel_from;
+        int sel_from = 0, sel_to = 0;
+        bool has_sel = false;
+        auto refresh_selection = [&] {
+            const auto selection = detail::edit_selection(*value, impl->caret, impl->sel_anchor, n_cp);
+            sel_from = selection.first; sel_to = selection.last; has_sel = selection.any();
+        };
+        refresh_selection();
 
         auto delete_sel = [&]() -> bool {
+            refresh_selection();
             if (!has_sel) return false;
-            const std::vector<uint32_t> cps = utf8_codepoints(*value);
-            std::vector<uint32_t> keep;
-            keep.reserve(cps.size());
-            for (int i = 0; i < int(cps.size()); ++i)
-                if (i < sel_from || i >= sel_to) keep.push_back(cps[i]);
-            *value = utf8_from_codepoints(keep, 0, keep.size());
-            impl->caret = sel_from;
-            impl->sel_anchor = -1;
+            detail::edit_erase(*value, sel_from, sel_to, impl->caret, impl->sel_anchor);
+            refresh_selection();
             changed = true;
             return true;
         };
         auto insert_text = [&](const std::string& ins) {
-            delete_sel();
-            std::vector<uint32_t> cps = utf8_codepoints(*value);
-            const std::vector<uint32_t> add = utf8_codepoints(ins);
-            cps.insert(cps.begin() + impl->caret, add.begin(), add.end());
-            *value = utf8_from_codepoints(cps, 0, cps.size());
-            impl->caret += int(add.size());
+            detail::edit_insert(*value, ins, impl->caret, impl->sel_anchor);
+            refresh_selection();
             impl->caret_blink = 0.0f;
             changed = true;
         };
@@ -11302,40 +11377,42 @@ bool Ui::textarea(std::string* value, const Rect& box, const Style& st) {
             delete_sel();
         };
 
-        if (!undone && kin.key_hit(KEY_BACKSPACE)) {
+        for (int repeat = undone ? 0 : kin.key_times(KEY_BACKSPACE); repeat > 0; --repeat) {
+            refresh_selection();
             edit_kind = detail::EDIT_DELETE;
             if ((kin.ctrl_of(KEY_BACKSPACE) || kin.alt_of(KEY_BACKSPACE)) && !has_sel) {
                 delete_span(detail::word_left(utf8_codepoints(*value), impl->caret), impl->caret);
             } else if (!delete_sel() && impl->caret > 0) {
-                std::vector<uint32_t> cps = utf8_codepoints(*value);
                 const int from = utf8_previous_grapheme(*value, impl->caret);
-                cps.erase(cps.begin() + from, cps.begin() + impl->caret);
-                *value = utf8_from_codepoints(cps, 0, cps.size());
-                impl->caret = from;
+                detail::edit_erase(*value, from, impl->caret, impl->caret, impl->sel_anchor);
                 changed = true;
             }
         }
-        if (!undone && kin.key_hit(KEY_DELETE)) {
+        for (int repeat = undone ? 0 : kin.key_times(KEY_DELETE); repeat > 0; --repeat) {
+            refresh_selection();
             edit_kind = detail::EDIT_DELETE;
             if ((kin.ctrl_of(KEY_DELETE) || kin.alt_of(KEY_DELETE)) && !has_sel) {
                 delete_span(impl->caret, detail::word_right(utf8_codepoints(*value), impl->caret));
             } else if (!delete_sel()) {
-                std::vector<uint32_t> cps = utf8_codepoints(*value);
                 const int to = utf8_next_grapheme(*value, impl->caret);
-                if (impl->caret < int(cps.size()) && to > impl->caret) {
-                    cps.erase(cps.begin() + impl->caret, cps.begin() + to);
-                    *value = utf8_from_codepoints(cps, 0, cps.size());
+                if (to > impl->caret) {
+                    detail::edit_erase(*value, impl->caret, to, impl->caret, impl->sel_anchor);
                     changed = true;
                 }
             }
         }
-        if (!undone && kin.key_hit(KEY_ENTER)) {
+        for (int repeat = undone ? 0 : kin.key_times(KEY_ENTER); repeat > 0; --repeat) {
             edit_kind = detail::EDIT_TYPE;
             insert_text(kin.ctrl() || kin.shift() ? "\n\n" : "\n");
         }
 
+        refresh_selection();
+        // Navigation in this frame must see lines after the preceding mutations.
+        if (changed) rebuild_lines();
+
         // ←/→：Ctrl 按词跳；Home/End：Ctrl 到文档首尾；Shift 一律扩选
-        if (!undone && kin.key_hit(KEY_LEFT)) {
+        for (int repeat = undone ? 0 : kin.key_times(KEY_LEFT); repeat > 0; --repeat) {
+            refresh_selection();
             if (!kin.shift()) {
                 impl->caret = has_sel ? sel_from
                                       : (kin.ctrl() ? detail::word_left(utf8_codepoints(*value), impl->caret)
@@ -11348,7 +11425,8 @@ bool Ui::textarea(std::string* value, const Rect& box, const Style& st) {
             }
             impl->caret_blink = 0.0f;
         }
-        if (!undone && kin.key_hit(KEY_RIGHT)) {
+        for (int repeat = undone ? 0 : kin.key_times(KEY_RIGHT); repeat > 0; --repeat) {
+            refresh_selection();
             if (!kin.shift()) {
                 impl->caret = has_sel ? sel_to
                                       : (kin.ctrl() ? detail::word_right(utf8_codepoints(*value), impl->caret)
@@ -11361,9 +11439,11 @@ bool Ui::textarea(std::string* value, const Rect& box, const Style& st) {
             }
             impl->caret_blink = 0.0f;
         }
-        if (!undone && (kin.key_hit(KEY_UP) || kin.key_hit(KEY_DOWN))) {
+        for (int repeat = undone ? 0 : std::max(kin.key_times(KEY_UP), kin.key_times(KEY_DOWN)); repeat > 0; --repeat) {
+            refresh_selection();
+            const int previous_caret = impl->caret;
             const std::pair<int, int> lc = to_linecol(impl->caret);
-            const int target = lc.first + (kin.key_pressed[KEY_UP] ? -1 : 1);
+            const int target = lc.first + (kin.key_hit(KEY_UP) ? -1 : 1);
             if (target >= 0 && target < int(lines.size())) {
                 // 上下移动保持"视觉列"，所以先量出当前行的像素横坐标再用它反查列
                 const float x = line_x(lc.first, lc.second);
@@ -11371,7 +11451,7 @@ bool Ui::textarea(std::string* value, const Rect& box, const Style& st) {
                 impl->caret = to_caret(target, col);
                 impl->caret_blink = 0.0f;
             }
-            if (kin.shift()) { if (impl->sel_anchor < 0) impl->sel_anchor = has_sel ? sel_from : impl->caret; }
+            if (kin.shift()) { if (impl->sel_anchor < 0) impl->sel_anchor = previous_caret; }
             else impl->sel_anchor = -1;
         }
         if (!undone && kin.key_hit(KEY_HOME)) {
@@ -11391,6 +11471,7 @@ bool Ui::textarea(std::string* value, const Rect& box, const Style& st) {
             }
             impl->caret_blink = 0.0f;
         }
+        refresh_selection();
         // 与单行 input 同一条纪律：可能没绑回调 → 必须判空；无选区不动剪贴板。
         if (!undone && kin.ctrl_of('C')) {
             if (has_sel && impl->try_set_clipboard) {
@@ -11432,8 +11513,17 @@ bool Ui::textarea(std::string* value, const Rect& box, const Style& st) {
         if (changed) rebuild_lines();
     }
 
-    // 光标行保持在视口内（先按光标位置调整，再统一夹到合法区间）
-    {
+    need_h = lh * float(lines.size());
+    max_off = std::max(0.0f, need_h - view_h);
+    // Explicit scrolling must not be undone by an idle caret, including another
+    // editor's caret. Follow only a focus transition, edit or caret-navigation event.
+    const Input& navigation = impl->input;
+    const bool follow_caret = focused && (changed || in.pressed
+        || impl->frame_start_focus.id != id || impl->frame_start_focus.scope != impl->state_scope_id
+        || navigation.key_hit(KEY_LEFT) || navigation.key_hit(KEY_RIGHT)
+        || navigation.key_hit(KEY_UP) || navigation.key_hit(KEY_DOWN)
+        || navigation.key_hit(KEY_HOME) || navigation.key_hit(KEY_END));
+    if (follow_caret) {
         const std::pair<int, int> lc = to_linecol(impl->caret);
         const float cy0 = lh * float(lc.first);
         const float cy1 = cy0 + lh;
@@ -12074,95 +12164,31 @@ bool Ui::menu(const std::string& label, const std::vector<std::string>& items,
     if (detail::is_focused(impl, id)) detail::paint_focus_ring(*this, box, rad, th.focus_ring);
     if (in.pressed) detail::grab_focus(impl, id);
     bool opened_by_activation = false;
-    if (in.clicked || (!open && detail::is_focused(impl, id) && impl->input.key_hit(KEY_DOWN))) {
+    if (!enabled) { open = false; impl->flags[id] = 0.0f; }
+    if (in.clicked || (enabled && !open && detail::is_focused(impl, id) && impl->input.key_hit(KEY_DOWN))) {
         open = !open;
         opened_by_activation = open;
         impl->flags[id] = open ? 1.0f : 0.0f;
         repaint();
     }
 
-    int chosen = -1;
-    bool closing = false;
     if (open && !items.empty()) {
-        const float item_h = std::max(box.h, 24.0f);   // kit Menu/Height Medium = 24
-        float list_w = box.w;
-        for (const auto& it : items) list_w = std::max(list_w, text_width(it, fs, 500) + 34.0f);
-        const float list_h = item_h * float(items.size()) + 8.0f;
-        float ly = box.bottom() + 4.0f;
-        if (ly + list_h > height() - 4.0f) ly = std::max(4.0f, box.y - 4.0f - list_h);
-        const Rect list(box.x, ly, list_w, list_h);
-
-        std::vector<Rect>    rects;
-        std::vector<uint64_t> ids;
-        std::vector<uint8_t> hov;
-        rects.reserve(items.size());
-        ids.reserve(items.size());
-        hov.reserve(items.size());
-        for (size_t i = 0; i < items.size(); ++i) {
-            const Rect r(list.x + 4.0f, list.y + 4.0f + item_h * float(i), list.w - 8.0f, item_h);
-            rects.push_back(r);
-            ids.push_back(impl->widget_id("menu_item", r, id + i, st.identity ? id + i : 0));
-            hov.push_back(0);
-        }
-        if (opened_by_activation) detail::grab_focus(impl, ids.front());
-
-        float& keyboard_index = impl->flags[id * 73u + 3u];
-        int hi = detail::clampi(int(keyboard_index + 0.5f), 0, int(items.size()) - 1);
-        const bool trigger_focused = detail::is_focused(impl, id);
-        bool item_focused = false;
-        for (size_t i = 0; i < ids.size(); ++i) {
-            if (detail::is_focused(impl, ids[i])) { hi = int(i); item_focused = true; break; }
-        }
-        if (!opened_by_activation && (trigger_focused || item_focused) && impl->input.key_hit(KEY_DOWN)) {
-            hi = trigger_focused ? 0 : std::min(hi + 1, int(items.size()) - 1);
-            detail::grab_focus(impl, ids[size_t(hi)]);
+        float list_width = box.w;
+        for (const auto& item : items) list_width = std::max(list_width, text_width(item, fs, 500) + 34.0f);
+        const auto choice = detail::popup_choices(*this, id, box, items, list_width,
+            std::max(box.h, 24.0f), fs, -1, opened_by_activation, z_first);
+        if (choice.index >= 0 || choice.dismissed) {
+            detail::grab_focus(impl, id);
+            impl->flags[id] = 0.0f;
             repaint();
-        } else if (item_focused && impl->input.key_hit(KEY_UP)) {
-            hi = std::max(hi - 1, 0);
-            detail::grab_focus(impl, ids[size_t(hi)]);
-            repaint();
+            if (choice.index >= 0) {
+                if (clicked_index) *clicked_index = choice.index;
+                return true;
+            }
         }
-        keyboard_index = float(hi);
-        {
-        Impl::SeqFrameEnd guard(impl);   // 项在帧内交互、帧末绘制，序号算帧末层
-        for (size_t i = 0; i < items.size(); ++i) {
-            detail::Interact ii = detail::interact(impl, ids[i], rects[i], true);
-            if (ii.hovered) { set_cursor(Cursor::Arrow); hov[i] = 1; }
-            if (ii.clicked) chosen = int(i);
-        }
-        }
-        if (item_focused) hov[size_t(hi)] = 1;
-        const bool inside_list = list.contains(impl->input.mouse.x, impl->input.mouse.y);
-        closing = impl->input.key_pressed[KEY_ESC] ||
-                  ((impl->input.pressed[0] || impl->input.pressed[1]) && !inside_list
-                   && !box.contains(impl->input.mouse.x, impl->input.mouse.y));
-
-        // 打开时把"触发器 + 下拉列表"登记为可交互区，其余地方全被闸门挡住。
-        // 触发器在普通层；列表帧末才画，层级用帧末基准（否则同帧后面画的控件会穿透）。
-        if (chosen < 0 && !closing) {
-            impl->gate_claim(box, z_first);
-            impl->gate_claim(list, Impl::Z_FRAME_END);
-            deferred([this, list, rects, ids, hov, items_copy = items, fs]() {
-                detail::paint_menu(*this, list, items_copy, rects, ids, hov, -1, false, fs);
-            });
-        }
-    }
-
-    if (chosen >= 0) {
-        if (clicked_index) *clicked_index = chosen;
-        detail::grab_focus(impl, id);
-        impl->flags[id] = 0.0f;
-        repaint();
-        return true;
-    }
-    if (closing) {
-        if (!items.empty()) detail::grab_focus(impl, id);
-        impl->flags[id] = 0.0f;
-        repaint();
     }
     return false;
 }
-
 // 菜单栏。和 menu() 的差别只有一条，但这条恰恰是桌面菜单栏的灵魂：
 // **点开一个之后，鼠标划到隔壁会自动切过去**（Web 上一堆库都做不到）。
 //
@@ -12187,6 +12213,8 @@ MenuPick Ui::menubar(const std::vector<std::string>& labels,
 
     // flags 里存「打开的是第几个 + 1」，0 表示全关（-1 也要能表示，所以不直接存下标）。
     int open_idx = int(impl->flags[bar_id]) - 1;
+    const int previous_open = open_idx;
+    if (!enabled) { open_idx = -1; impl->flags[bar_id] = 0.0f; }
 
     // --- 底板：默认 Ghost（透明），只留一条底边线，正好当菜单栏用 ---
     detail::Skin sk = detail::make_skin(th, st, Style::Ghost, rad);
@@ -12279,102 +12307,33 @@ MenuPick Ui::menubar(const std::vector<std::string>& labels,
     // --- 下拉 ---
     if (open_idx >= 0 && open_idx < int(labels.size()) && open_idx < int(items.size())
         && !items[size_t(open_idx)].empty()) {
-        const std::vector<std::string>& src = items[size_t(open_idx)];
-        const float item_h = std::max(box.h, 24.0f);   // kit Menu/Height Medium = 24
-        float list_w = std::max(trg[size_t(open_idx)].w, 140.0f);
-        for (const auto& it : src) list_w = std::max(list_w, text_width(it, fs, 500) + 34.0f);
-        const float list_h = item_h * float(src.size()) + 8.0f;
-        float lx = trg[size_t(open_idx)].x;
-        if (lx + list_w > width() - 4.0f) lx = std::max(4.0f, width() - 4.0f - list_w);
-        const Rect list(lx, box.bottom() + 3.0f, list_w, list_h);
-
-
-        std::vector<Rect>     rects;
-        std::vector<uint64_t> ids;
-        std::vector<uint8_t>  lhov;
-        rects.reserve(src.size());
-        ids.reserve(src.size());
-        lhov.reserve(src.size());
-        for (size_t i = 0; i < src.size(); ++i) {
-            const Rect r(list.x + 4.0f, list.y + 4.0f + item_h * float(i), list.w - 8.0f, item_h);
-            rects.push_back(r);
-            ids.push_back(impl->widget_id("menubar_li", r, bar_id + i, st.identity ? bar_id + i : 0));
-            lhov.push_back(0);
-        }
-        for (size_t i = 0; i < ids.size(); ++i)
-            if (detail::is_focused(impl, ids[i])) lhov[i] = 1;
-        bool child_focused = false;
-        int hi = detail::clampi(int(impl->flags[bar_id * 97u + 3u] + 0.5f), 0,
-                                std::max(0, int(ids.size()) - 1));
-        for (size_t i = 0; i < ids.size(); ++i) {
-            if (detail::is_focused(impl, ids[i])) { hi = int(i); child_focused = true; break; }
-        }
-        if (focused_top == open_idx && impl->input.key_hit(KEY_DOWN)) {
-            hi = 0;
-            detail::grab_focus(impl, ids.front());
-            child_focused = true;
-            repaint();
-        } else if (child_focused && impl->input.key_hit(KEY_DOWN)) {
-            hi = std::min(hi + 1, int(ids.size()) - 1);
-            detail::grab_focus(impl, ids[size_t(hi)]);
-            repaint();
-        } else if (child_focused && impl->input.key_hit(KEY_UP)) {
-            hi = std::max(hi - 1, 0);
-            detail::grab_focus(impl, ids[size_t(hi)]);
-            repaint();
-        } else if (child_focused && impl->input.key_hit(KEY_RIGHT) && !labels.empty()) {
-            const int next = (open_idx + 1) % int(labels.size());
-            detail::grab_focus(impl, top_ids[size_t(next)]);
-            open_idx = next;
-            repaint();
-        } else if (child_focused && impl->input.key_hit(KEY_LEFT) && !labels.empty()) {
-            const int next = (open_idx + int(labels.size()) - 1) % int(labels.size());
-            detail::grab_focus(impl, top_ids[size_t(next)]);
-            open_idx = next;
-            repaint();
-        }
-        impl->flags[bar_id * 97u + 3u] = float(hi);
-        impl->flags[bar_id] = open_idx < 0 ? 0.0f : float(open_idx) + 1.0f;
-        if (child_focused || (focused_top == open_idx && impl->input.key_hit(KEY_DOWN)))
-            lhov[size_t(hi)] = 1;
-        int chosen = -1;
-        {
-        Impl::SeqFrameEnd guard(impl);  // 项在帧内交互、帧末绘制，序号算帧末层
-        for (size_t i = 0; i < rects.size(); ++i) {
-            detail::Interact ii = detail::interact(impl, ids[i], rects[i], true);
-            if (ii.hovered) { set_cursor(Cursor::Arrow); lhov[i] = 1; }
-            if (ii.clicked) chosen = int(i);
-        }
-        }
-        // 点菜单栏自己不算"点外面" —— 那是切换/收起，由上面的逻辑管。
-        const bool in_list = list.contains(impl->input.mouse.x, impl->input.mouse.y);
-        const bool in_bar  = box.contains(impl->input.mouse.x, impl->input.mouse.y);
-        const bool closing = (impl->input.key_pressed[KEY_ESC] && child_focused)
-                          || ((impl->input.pressed[0] || impl->input.pressed[1])
-                              && !in_list && !in_bar);
-
-        if (chosen < 0 && !closing) {
-            impl->gate_claim(box, z_first);
-            impl->gate_claim(list, Impl::Z_FRAME_END);
-            impl->gate_claim(trg[size_t(open_idx)], z_first);
-            deferred([this, list, rects, ids, lhov, litems = src, fs]() {
-                detail::paint_menu(*this, list, litems, rects, ids, lhov, -1, false, fs);
-            });
-        }
-
-        if (chosen >= 0) {
-            pick.menu = open_idx;
-            pick.item = chosen;
+        const uint64_t popup_id = detail::hash_combine(bar_id, uint64_t(open_idx) + 1);
+        const int old_hi = std::max(0, int(impl->flags[detail::hash_combine(popup_id, 0x706f706869ull)]));
+        const bool child_focused = detail::is_focused(impl, detail::popup_item_id(popup_id, old_hi));
+        if (child_focused && (impl->input.key_hit(KEY_LEFT) || impl->input.key_hit(KEY_RIGHT))) {
+            const int step = impl->input.key_hit(KEY_RIGHT) ? 1 : int(labels.size()) - 1;
+            open_idx = (open_idx + step) % int(labels.size());
             detail::grab_focus(impl, top_ids[size_t(open_idx)]);
-            impl->flags[bar_id] = 0.0f;
-            repaint();
-        } else if (closing) {
-            detail::grab_focus(impl, top_ids[size_t(open_idx)]);
-            impl->flags[bar_id] = 0.0f;
             repaint();
         }
-    }
-    return pick;
+        impl->flags[bar_id] = float(open_idx) + 1.0f;
+        if (open_idx < int(items.size()) && !items[size_t(open_idx)].empty()) {
+            const auto& src = items[size_t(open_idx)];
+            float list_w = std::max(trg[size_t(open_idx)].w, 140.0f);
+            for (const auto& it : src) list_w = std::max(list_w, text_width(it, fs, 500) + 34.0f);
+            const bool opened = previous_open != open_idx
+                || (focused_top == open_idx && impl->input.key_hit(KEY_DOWN));
+            const auto choice = detail::popup_choices(*this,
+                detail::hash_combine(bar_id, uint64_t(open_idx) + 1), trg[size_t(open_idx)],
+                src, list_w, std::max(box.h, 24.0f), fs, -1, opened, z_first, &box);
+            if (choice.index >= 0 || choice.dismissed) {
+                if (choice.index >= 0) { pick.menu = open_idx; pick.item = choice.index; }
+                detail::grab_focus(impl, top_ids[size_t(open_idx)]);
+                impl->flags[bar_id] = 0.0f;
+                repaint();
+            }
+        }
+    }    return pick;
 }
 
 // 模态框。约定：在帧回调的**末尾**调用；返回 true 表示本帧处于打开态，
@@ -12849,7 +12808,7 @@ bool Ui::input_otp(std::string* value, int length, const Rect& box, const Style&
 
     // 当前格存在 flags 里：必须夹住，length 改小以后旧值会越界。
     float& cur_f = impl->flags[id * 103u + 1u];
-    int cur = detail::clampi(int(cur_f + 0.5f), 0, int(value->size()));
+    int cur = detail::clampi(int(cur_f + 0.5f), 0, std::min(length, int(value->size())));
 
     detail::Interact in = detail::interact(impl, id, box, !st.disabled);
     bool focused = detail::editor_focused(impl, id, !st.disabled);
@@ -12864,22 +12823,32 @@ bool Ui::input_otp(std::string* value, int length, const Rect& box, const Style&
 
     if (focused) {
         const Input& kin = impl->input;
-        // 只收数字：粘贴 "12a3" 也只吃 1、2、3
-        for (char ch : kin.text_input) {
-            if (ch < '0' || ch > '9') continue;
-            if (cur < int(value->size())) (*value)[size_t(cur)] = ch;
-            else if (cur < length)        value->push_back(ch);
-            else break;
-            ++cur;
-            changed = true;
-        }
-        if (kin.key_hit(KEY_BACKSPACE) && cur > 0) {
+        auto insert_digits = [&](const std::string& text) {
+            for (char ch : text) {
+                if (ch < '0' || ch > '9') continue;
+                if (cur >= length) break;
+                if (cur < int(value->size())) (*value)[size_t(cur)] = ch;
+                else value->push_back(ch);
+                ++cur;
+                changed = true;
+            }
+        };
+        // Share the editor's late-paste validation, including cursor/model changes.
+        impl->caret = cur; impl->sel_anchor = -1;
+        if (kin.ctrl_of('V') || (impl->paste && impl->paste->id == id && impl->paste->ready))
+            insert_digits(impl->paste_text(id, *value, kin.ctrl_of('V')));
+        if (!kin.ctrl() && !kin.super() && impl->text_veto <= 0) insert_digits(kin.text_input);
+        for (int repeat = kin.key_times(KEY_BACKSPACE); repeat > 0 && cur > 0; --repeat) {
             --cur;
             if (cur < int(value->size())) value->erase(size_t(cur), 1);
             changed = true;
         }
-        if (kin.key_hit(KEY_LEFT) && cur > 0) --cur;
-        if (kin.key_hit(KEY_RIGHT) && cur < int(value->size())) ++cur;
+        cur = detail::clampi(cur + kin.key_times(KEY_RIGHT) - kin.key_times(KEY_LEFT),
+                            0, std::min(length, int(value->size())));
+        if (kin.key_hit(KEY_HOME)) cur = 0;
+        if (kin.key_hit(KEY_END)) cur = std::min(length, int(value->size()));
+        if (kin.key_pressed[KEY_ESC]) { detail::drop_focus(impl); focused = false; }
+        impl->caret = cur;
         if (changed) { repaint(); impl->caret_blink = 0.0f; }
     }
     if (cur > int(value->size())) cur = int(value->size());
@@ -13204,7 +13173,7 @@ bool Ui::calendar(int* year, int* month, int* day, const Rect& box, const Style&
     for (int k = 0; k < 2; ++k) {
         const Rect& r = (k == 0) ? prev_r : next_r;
         const uint64_t id = impl->widget_id("cal_nav", r, base + uint64_t(k), st.identity ? base + uint64_t(k) : 0);
-        detail::Interact in = detail::interact(impl, id, r, true);
+        detail::Interact in = detail::interact(impl, id, r, !st.disabled);
         if (in.hovered) set_cursor(Cursor::Arrow);
         const float t_h = detail::animate_value(impl, id * 109u + 1u, in.hovered ? 1.0f : 0.0f, 20.0f);
         if (t_h > 0.01f) fill_rect(r, th.fill3.scaled_alpha(t_h), rad);
@@ -13250,7 +13219,7 @@ bool Ui::calendar(int* year, int* month, int* day, const Rect& box, const Style&
             const Rect r(box.x + cw * float(col), wkh.bottom() + ch * float(row), cw, ch);
             const Rect inner = r.inset(3.0f, 2.0f);
             const uint64_t id = impl->widget_id("cal_day", r, base + uint64_t(d), st.identity ? base + uint64_t(d) : 0);
-            detail::Interact in = detail::interact(impl, id, inner, true);
+            detail::Interact in = detail::interact(impl, id, inner, !st.disabled);
             if (in.hovered) set_cursor(Cursor::Arrow);
             const bool is_sel = (d == sel);
             const float t_h = detail::animate_value(impl, id * 113u + 1u, (in.hovered && !is_sel) ? 1.0f : 0.0f, 20.0f);
@@ -13672,6 +13641,7 @@ bool Ui::context_menu(const Rect& area, const std::vector<std::string>& items,
 
     bool open = impl->flags[id] > 0.5f;
     bool opened_now = false;
+    if (st.disabled) { impl->flags[id] = 0.0f; return false; }
     const auto focused_control = std::find_if(impl->focus_targets.begin(), impl->focus_targets.end(), [&](const Impl::FocusTarget& target) {
         return target.id == impl->focus_id && target.scope == impl->focus_scope_id
             && area.contains(target.box.cx(), target.box.cy());
@@ -13687,7 +13657,8 @@ bool Ui::context_menu(const Rect& area, const std::vector<std::string>& items,
     }
 
     // 右键：必须真的落在 area 里，而且没被浮层压住
-    if (!open && kin.pressed[1] && area.contains(kin.mouse.x, kin.mouse.y)
+    if (!impl->measure_on && !open && kin.pressed[1] && area.contains(kin.mouse.x, kin.mouse.y)
+        && !impl->clip_excludes(kin.mouse.x, kin.mouse.y)
         && !impl->gate_blocked(impl->seq, kin.mouse.x, kin.mouse.y)) {
         impl->flags[id * 127u + 1u] = kin.mouse.x;
         impl->flags[id * 127u + 2u] = kin.mouse.y;
@@ -13700,79 +13671,20 @@ bool Ui::context_menu(const Rect& area, const std::vector<std::string>& items,
 
     float lw = 120.0f;
     for (const auto& it : items) lw = std::max(lw, text_width(it, fs, 500) + 36.0f);
-    const float lh = item_h * float(items.size()) + 8.0f;
-    float lx = impl->flags[id * 127u + 1u];
-    float ly = impl->flags[id * 127u + 2u];
-    lx = detail::clampf(lx, 4.0f, std::max(4.0f, width() - lw - 4.0f));
-    ly = detail::clampf(ly, 4.0f, std::max(4.0f, height() - lh - 4.0f));
-    const Rect list(lx, ly, lw, lh);
-
-    std::vector<Rect> rects;
-    std::vector<uint64_t> ids;
-    std::vector<uint8_t> hov;
-    rects.reserve(items.size());
-    ids.reserve(items.size());
-    hov.reserve(items.size());
-    for (size_t i = 0; i < items.size(); ++i) {
-        const Rect r(list.x + 4.0f, list.y + 4.0f + item_h * float(i), list.w - 8.0f, item_h);
-        rects.push_back(r);
-        ids.push_back(impl->widget_id("ctx_item", r, id + uint64_t(i), st.identity ? id + uint64_t(i) : 0));
-        hov.push_back(0);
-    }
-    if (opened_now) detail::grab_focus(impl, ids.front());
-
-    int chosen = -1;
-    {
-    Impl::SeqFrameEnd guard(impl);      // 项在帧内交互、帧末绘制，序号算帧末层
-    for (size_t i = 0; i < items.size(); ++i) {
-        detail::Interact ii = detail::interact(impl, ids[i], rects[i], true);
-        if (ii.hovered) { set_cursor(Cursor::Arrow); hov[i] = 1; }
-        if (ii.clicked) chosen = int(i);
-    }
-    }
-
-    float& keyboard_index = impl->flags[id * 127u + 3u];
-    int hi = detail::clampi(int(keyboard_index + 0.5f), 0, int(items.size()) - 1);
-    bool item_focused = false;
-    for (size_t i = 0; i < ids.size(); ++i) {
-        if (detail::is_focused(impl, ids[i])) { hi = int(i); item_focused = true; break; }
-    }
-    if (item_focused && kin.key_hit(KEY_DOWN)) {
-        hi = std::min(hi + 1, int(items.size()) - 1);
-        detail::grab_focus(impl, ids[size_t(hi)]);
-        repaint();
-    } else if (item_focused && kin.key_hit(KEY_UP)) {
-        hi = std::max(hi - 1, 0);
-        detail::grab_focus(impl, ids[size_t(hi)]);
-        repaint();
-    }
-    keyboard_index = float(hi);
-    if (item_focused) hov[size_t(hi)] = 1;
-
-    bool close = false;
-    if (chosen >= 0) close = true;
-    if ((kin.pressed[0] || kin.pressed[1]) && !list.contains(kin.mouse.x, kin.mouse.y)) close = true;
-    if (kin.key_pressed[KEY_ESC]) close = true;
-
-    if (!close) {
-        impl->gate_claim(list, Impl::Z_FRAME_END);
-        deferred([this, list, rects, ids, hov, items_copy = items, fs]() {
-            detail::paint_menu(*this, list, items_copy, rects, ids, hov, -1, false, fs);
-        });
-    }
-
-    if (close) {
+    const Rect anchor(impl->flags[id * 127u + 1u], impl->flags[id * 127u + 2u], 0, 0);
+    const auto choice = detail::popup_choices(*this, id, anchor, items, lw,
+        item_h, fs, -1, opened_now, impl->seq);
+    if (choice.index >= 0 || choice.dismissed) {
         detail::drop_focus(impl);
         impl->flags[id] = 0.0f;
         repaint();
-    }
-    if (chosen >= 0) {
-        if (clicked_index) *clicked_index = chosen;
-        return true;
+        if (choice.index >= 0) {
+            if (clicked_index) *clicked_index = choice.index;
+            return true;
+        }
     }
     return false;
 }
-
 // -----------------------------------------------------------------------------
 //  Combobox —— 可搜索的下拉选择
 //
@@ -13802,6 +13714,10 @@ bool Ui::combobox(const std::vector<std::string>& items, int* index,
     if (in.hovered) set_cursor(Cursor::Arrow);
     if (in.pressed) detail::grab_focus(impl, id);
     bool focused = detail::is_focused(impl, id) || detail::is_focused(impl, search_id);
+    if (st.disabled) {
+        if (focused) detail::drop_focus(impl);
+        focused = false; open = false; impl->flags[id] = 0.0f;
+    }
     if (focused && impl->gate_blocked_here(box)) { detail::drop_focus(impl); focused = false; }
 
     if (in.clicked) {
@@ -13844,34 +13760,40 @@ bool Ui::combobox(const std::vector<std::string>& items, int* index,
 
     if (!open) return false;
 
+    bool query_changed = false;
     // ---- 键盘：搜索词 / 上下移动 / 回车 / Esc ----
     if (focused) {
         const Input& kin = impl->input;
         impl->caret = detail::clampi(impl->caret, 0, utf8_grapheme_count(query));
-        if (!kin.text_input.empty()) {
+        if (!kin.ctrl() && !kin.super() && impl->text_veto <= 0 && !kin.text_input.empty()) {
+            const std::string inserted = utf8_from_codepoints(utf8_codepoints(kin.text_input));
             const size_t offset = utf8_grapheme_byte_offset(query, impl->caret);
-            query.insert(offset, kin.text_input);
-            const int inserted_cp = utf8_count(query.substr(0, offset + kin.text_input.size()));
+            query.insert(offset, inserted);
+            const int inserted_cp = utf8_count(query.substr(0, offset + inserted.size()));
             impl->caret = detail::GraphemeMap(query).unit_from_codepoint(inserted_cp, true);
             impl->caret_blink = 0;
+            query_changed = true;
             repaint();
         }
-        if (kin.key_hit(KEY_BACKSPACE) && impl->caret > 0) {
+        for (int repeat = kin.key_times(KEY_BACKSPACE); repeat > 0 && impl->caret > 0; --repeat) {
             const size_t first = utf8_grapheme_byte_offset(query, impl->caret - 1);
             const size_t last = utf8_grapheme_byte_offset(query, impl->caret);
             query.erase(first, last - first);
             --impl->caret;
-            impl->caret_blink = 0;
-            repaint();
-        } else if (kin.key_hit(KEY_DELETE) && impl->caret < utf8_grapheme_count(query)) {
-            const size_t first = utf8_grapheme_byte_offset(query, impl->caret);
-            const size_t last = utf8_grapheme_byte_offset(query, impl->caret + 1);
-            query.erase(first, last - first);
+            query_changed = true;
             impl->caret_blink = 0;
             repaint();
         }
-        if (kin.key_hit(KEY_LEFT)) impl->caret = std::max(0, impl->caret - 1);
-        if (kin.key_hit(KEY_RIGHT)) impl->caret = std::min(utf8_grapheme_count(query), impl->caret + 1);
+        for (int repeat = kin.key_times(KEY_DELETE); repeat > 0 && impl->caret < utf8_grapheme_count(query); --repeat) {
+            const size_t first = utf8_grapheme_byte_offset(query, impl->caret);
+            const size_t last = utf8_grapheme_byte_offset(query, impl->caret + 1);
+            query.erase(first, last - first);
+            query_changed = true;
+            impl->caret_blink = 0;
+            repaint();
+        }
+        if (kin.key_hit(KEY_LEFT)) impl->caret = std::max(0, impl->caret - kin.key_times(KEY_LEFT));
+        if (kin.key_hit(KEY_RIGHT)) impl->caret = std::min(utf8_grapheme_count(query), impl->caret + kin.key_times(KEY_RIGHT));
         if (kin.key_hit(KEY_HOME)) impl->caret = 0;
         if (kin.key_hit(KEY_END)) impl->caret = utf8_grapheme_count(query);
     }
@@ -13882,18 +13804,37 @@ bool Ui::combobox(const std::vector<std::string>& items, int* index,
     for (int i = 0; i < int(items.size()); ++i)
         if (detail::contains_ci(items[size_t(i)], query)) vis.push_back(i);
 
-    const int max_rows = 7;
-    const int rows = std::min(int(vis.size()), max_rows);
     const float search_h = std::max(fs + 8.0f, 22.0f);
+    const float below = std::max(0.0f, height() - box.bottom() - 8.0f);
+    const float above = std::max(0.0f, box.y - 8.0f);
+    const int max_rows = std::max(1, std::min(7,
+        int((std::max(below, above) - search_h - 12.0f) / item_h)));
+    const int rows = std::min(int(vis.size()), max_rows);
 
     float& hi_f = impl->flags[id * 131u + 1u];
     int hi = detail::clampi(int(hi_f + 0.5f), 0, std::max(0, int(vis.size()) - 1));
+    if (query_changed) hi = 0;
+    const auto item_id = [this, id](int source) {
+        return impl->widget_id("cb_item", Rect(), 0, id + uint64_t(source) + 1u);
+    };
+    bool child_focused = false;
+    for (int i = 0; i < int(vis.size()); ++i) if (detail::is_focused(impl, item_id(vis[size_t(i)]))) {
+        hi = i; child_focused = true; break;
+    }
+    const bool navigate_list = (focused || child_focused) && (impl->input.key_hit(KEY_DOWN)
+        || impl->input.key_hit(KEY_UP) || impl->input.key_hit(KEY_PAGEUP) || impl->input.key_hit(KEY_PAGEDOWN));
 
     bool picked = false, close = false;
-    if (focused) {
+    if (focused || child_focused) {
         const Input& kin = impl->input;
-        if (kin.key_hit(KEY_DOWN) && hi + 1 < int(vis.size())) { ++hi; repaint(); }
-        if (kin.key_hit(KEY_UP) && hi > 0) { --hi; repaint(); }
+        const int next = detail::clampi(hi + kin.key_times(KEY_DOWN) - kin.key_times(KEY_UP)
+            + rows * (kin.key_times(KEY_PAGEDOWN) - kin.key_times(KEY_PAGEUP)),
+            0, std::max(0, int(vis.size()) - 1));
+        if (next != hi) {
+            hi = next;
+            if (child_focused && !vis.empty()) detail::grab_focus(impl, item_id(vis[size_t(hi)]));
+            repaint();
+        }
         if (kin.key_pressed[KEY_ENTER] && !in.clicked && !vis.empty()) {
             *index = vis[size_t(hi)];
             picked = true;
@@ -13906,8 +13847,21 @@ bool Ui::combobox(const std::vector<std::string>& items, int* index,
     const float list_h = search_h + 4.0f + item_h * float(std::max(rows, 1)) + 8.0f;
     float ly = box.bottom() + 4.0f;
     if (ly + list_h > height() - 4.0f) ly = std::max(4.0f, box.y - 4.0f - list_h);
-    const Rect list(box.x, ly, box.w, list_h);
+    const float list_w = std::min(box.w, std::max(1.0f, width() - 8.0f));
+    const Rect list(detail::clampf(box.x, 4.0f, std::max(4.0f, width() - list_w - 4.0f)),
+        detail::clampf(ly, 4.0f, std::max(4.0f, height() - list_h - 4.0f)), list_w, list_h);
     const Rect sr(list.x + 4.0f, list.y + 4.0f, list.w - 8.0f, search_h);
+
+    float& first_f = impl->flags[id * 131u + 2u];
+    const int max_first = std::max(0, int(vis.size()) - rows);
+    int first = detail::clampi(int(first_f), 0, max_first);
+    if (rows > 0 && (query_changed || navigate_list || in.clicked))
+        first = detail::clampi(first, std::max(0, hi - rows + 1), std::min(hi, max_first));
+    if (rows == 0) first = 0;
+    if (list.contains(impl->input.mouse) && !impl->gate_blocked(Impl::Z_FRAME_END, impl->input.mouse.x, impl->input.mouse.y)
+        && std::fabs(impl->input.wheel) > .001f)
+        first = detail::clampi(first - int(std::round(impl->input.wheel * 3.0f)), 0, max_first);
+    first_f = float(first);
 
     impl->gate_claim(box, z_first);
     impl->gate_claim(list, Impl::Z_FRAME_END);
@@ -13918,22 +13872,24 @@ bool Ui::combobox(const std::vector<std::string>& items, int* index,
     int chosen_now = -1;
     {
     Impl::SeqFrameEnd guard(impl);
+    detail::PopupHitClip clip(impl, list);
     const detail::Interact search_hit = detail::interact(impl, search_id, sr, true);
     if (search_hit.pressed) {
         detail::grab_focus(impl, search_id);
-        impl->caret = utf8_snap_grapheme(query, detail::caret_from_x(*this, query,
+        const detail::GraphemeMap positions(query);
+        impl->caret = positions.unit_from_codepoint(detail::caret_from_x(*this, query,
             impl->input.mouse.x - (sr.x + 20.0f), fs, 400));
         impl->caret_blink = 0;
     }
     for (int r = 0; r < rows; ++r) {
         const Rect rr(list.x + 4.0f, sr.bottom() + 4.0f + item_h * float(r), list.w - 8.0f, item_h);
-        const uint64_t iid = impl->widget_id("cb_item", rr, id + uint64_t(vis[size_t(r)]), st.identity ? id + uint64_t(vis[size_t(r)]) : 0);
+        const uint64_t iid = item_id(vis[size_t(first + r)]);
         detail::Interact ii = detail::interact(impl, iid, rr, true);
         if (ii.hovered) {
             set_cursor(Cursor::Arrow);
-            if (impl->input.mouse_delta.x != 0 || impl->input.mouse_delta.y != 0 || impl->input.pressed[0]) hi = r;
+            if (impl->input.mouse_delta.x != 0 || impl->input.mouse_delta.y != 0 || impl->input.pressed[0]) hi = first + r;
         }
-        if (ii.clicked) chosen_now = vis[size_t(r)];
+        if (ii.clicked) chosen_now = vis[size_t(first + r)];
     }
     }
     hi_f = float(hi);
@@ -13944,9 +13900,17 @@ bool Ui::combobox(const std::vector<std::string>& items, int* index,
         close = true;
     }
 
-    // 帧末回调按值持有快照，调用方和控件状态可在返回后继续变化。
-    deferred([this, list, sr, rad, item_h, fs, th_c = th, items_c = items, vis_c = vis,
-              query_c = query, hi_c = hi, sel_c = *index, rows, search_focused = detail::is_focused(impl, search_id),
+    std::vector<std::string> visible_items;
+    std::vector<int> visible_indices;
+    for (int r = 0; r < rows; ++r) {
+        const int source = vis[size_t(first + r)];
+        visible_items.push_back(items[size_t(source)]); visible_indices.push_back(source);
+    }
+    if (detail::is_focused(impl, search_id)) impl->schedule_caret();
+    // Frame callbacks own only the visible display snapshot.
+    deferred([this, list, sr, item_h, fs, th_c = th,
+              items_c = std::move(visible_items), vis_c = std::move(visible_indices),
+              query_c = query, hi_c = hi - first, sel_c = *index, rows, search_focused = detail::is_focused(impl, search_id),
               caret = impl->caret, caret_visible = std::fmod(impl->caret_blink, 1.06f) < 0.62f]() {
         // 容器和 menu 是同一套：r10、Quaternary 投影、1px 分隔线
         const float lrad = 10.0f;
@@ -13995,7 +13959,7 @@ bool Ui::combobox(const std::vector<std::string>& items, int* index,
             its.font_weight = on ? 600 : 500;
             its.align = Align::Left;
             its.valign = VAlign::Middle;
-            draw_text(items_c[size_t(ii)], Rect(rr.x + 24.0f, rr.y, rr.w - 30.0f, rr.h), fg, its);
+            draw_text(items_c[size_t(r)], Rect(rr.x + 24.0f, rr.y, rr.w - 30.0f, rr.h), fg, its);
         }
         if (rows == 0) {
             Style es;
@@ -14038,13 +14002,12 @@ bool Ui::split_pane(float* ratio, const Rect& box, Rect* first, Rect* second,
     if (vertical) handle = Rect(box.x + box.w * r - bar * 0.5f, box.y, bar, box.h);
     else          handle = Rect(box.x, box.y + box.h * r - bar * 0.5f, box.w, bar);
 
-    const bool hot = handle.contains(impl->input.mouse.x, impl->input.mouse.y);
-    impl->hover_region(handle);       // 分隔条靠光标形状反馈，得能被"唤醒"
+    const auto interaction = detail::interact(impl, id, handle, !st.disabled);
+    const bool hot = interaction.hovered;
     if (hot) set_cursor(vertical ? Cursor::ResizeH : Cursor::ResizeV);
 
-    bool dragging = impl->flags[id] > 0.5f;
-    if (hot && impl->input.pressed[0]) { impl->flags[id] = 1.0f; dragging = true; }
-    if (dragging && !impl->input.down[0]) { impl->flags[id] = 0.0f; dragging = false; }
+    const bool dragging = !st.disabled && impl->active == id && impl->input.down[0];
+    impl->flags[id] = dragging ? 1.0f : 0.0f;
 
     bool changed = false;
     if (dragging) {
@@ -14054,11 +14017,22 @@ bool Ui::split_pane(float* ratio, const Rect& box, Rect* first, Rect* second,
         const float nr = detail::clampf(raw, min_ratio, 1.0f - min_ratio);
         if (std::fabs(nr - *ratio) > 0.0005f) { *ratio = nr; r = nr; changed = true; repaint(); }
     }
+    if (!st.disabled && detail::is_focused(impl, id) && !impl->gate_blocked_here(handle)
+        && !impl->input.ctrl() && !impl->input.alt() && !impl->input.super()) {
+        const Input& keys = impl->input;
+        float next = r + (keys.shift() ? .1f : .01f) * float(keys.key_times(vertical ? KEY_RIGHT : KEY_DOWN)
+                                     - keys.key_times(vertical ? KEY_LEFT : KEY_UP));
+        if (keys.key_hit(KEY_HOME)) next = min_ratio;
+        if (keys.key_hit(KEY_END)) next = 1.0f - min_ratio;
+        next = detail::clampf(next, min_ratio, 1.0f - min_ratio);
+        if (next != r) { *ratio = r = next; changed = true; repaint(); }
+    }
 
     // 视觉只有 1px，热区是 7px —— 和滚动条同一个取舍：看得见但不抢眼。
     const Color bc = dragging ? th.focus_ring : (hot ? th.label.with_alpha(70) : th.separator);
     if (vertical) fill_rect(Rect(box.x + box.w * r - 0.5f, box.y, 1.0f, box.h), bc, 0.0f);
     else          fill_rect(Rect(box.x, box.y + box.h * r - 0.5f, box.w, 1.0f), bc, 0.0f);
+    if (detail::is_focused(impl, id)) detail::paint_focus_ring(*this, handle, 2.0f, th.focus_ring);
 
     if (first) {
         *first = vertical ? Rect(box.x, box.y, std::max(box.w * r - bar * 0.5f, 0.0f), box.h)
@@ -14446,6 +14420,8 @@ inline std::vector<Window*>& scheduled_windows() {
 }
 } // namespace detail
 
+namespace detail { inline void cancel_clipboard_receive(Window::Impl*); }
+
 struct Window::Impl {
     Ui ui;
     Theme theme = Theme::light();
@@ -14493,6 +14469,7 @@ struct Window::Impl {
     int clipboard_fd = -1;
     std::string clipboard_data;
     void finish_clipboard(std::string text) {
+        detail::cancel_clipboard_receive(this);
 #ifndef AINO_PLATFORM_WINDOWS
         if (clipboard_fd >= 0) ::close(clipboard_fd);
 #endif
@@ -14534,6 +14511,20 @@ inline void wayland_set_ime_pos(WaylandState* s, float x, float top, float botto
 
 Window::Window(const WindowConfig& cfg) : impl(new Impl()) {
     if (!impl->wake_signal.valid()) return;
+    bool committed = false;
+    detail::ScopeExit rollback([&] {
+        if (committed) return;
+#ifdef AINO_PLATFORM_WINDOWS
+        detail::w32_destroy(this);
+#elif defined(AINO_PLATFORM_X11)
+        detail::x11_destroy(this);
+#elif defined(AINO_PLATFORM_WAYLAND)
+        detail::wayland_destroy(this);
+#elif defined(AINO_PLATFORM_MACOS)
+        detail::cocoa_destroy(this);
+#endif
+        delete impl; impl = nullptr;
+    });
     impl->cfg = cfg;
     impl->theme = Theme::light();
     // 字体家族名先进主题，再交给后端建文本渲染器 —— 渲染器和主题必须用同一个
@@ -14607,11 +14598,14 @@ Window::Window(const WindowConfig& cfg) : impl(new Impl()) {
 #elif defined(AINO_PLATFORM_MACOS)
     detail::cocoa_create(this, impl->cfg);
 #endif
+    committed = true;
 }
 
 Window::~Window() {
     auto& windows = detail::scheduled_windows();
     windows.erase(std::remove(windows.begin(), windows.end(), this), windows.end());
+    detail::cancel_clipboard_receive(impl);
+    impl->clipboard_complete = {};
 #ifdef AINO_PLATFORM_WINDOWS
     detail::w32_destroy(this);
 #elif defined(AINO_PLATFORM_X11)
@@ -14772,13 +14766,7 @@ inline void win_sync_caption_theme(Win32State* state, bool dark) {
 
 inline UINT win_dpi_of(HWND hwnd) {
     typedef UINT (WINAPI *PFN_GetDpiForWindow)(HWND);
-    static PFN_GetDpiForWindow fn = nullptr;
-    static bool tried = false;
-    if (!tried) {
-        tried = true;
-        HMODULE u = GetModuleHandleW(L"user32.dll");
-        if (u) fn = dll_proc<PFN_GetDpiForWindow>(u, "GetDpiForWindow");
-    }
+    static const auto fn = dll_proc<PFN_GetDpiForWindow>(GetModuleHandleW(L"user32.dll"), "GetDpiForWindow");
     if (fn && hwnd) { UINT d = fn(hwnd); if (d) return d; }
     HDC dc = GetDC(nullptr);
     UINT d = UINT(GetDeviceCaps(dc, LOGPIXELSX));
@@ -14816,17 +14804,33 @@ inline void win_update_icons(Win32State* state, UINT dpi) {
         std::fprintf(stderr, "[aino] Cannot load icon at %u DPI\n", dpi);
 }
 
-inline void win_enable_dpi_awareness() {
-    typedef BOOL (WINAPI *PFN_SetProcessDpiAwarenessContext)(void*);
-    static bool done = false;
-    if (done) return;
-    done = true;
-    HMODULE u = GetModuleHandleW(L"user32.dll");
-    if (u) {
-        auto fn = dll_proc<PFN_SetProcessDpiAwarenessContext>(u, "SetProcessDpiAwarenessContext");
-        if (fn && fn(reinterpret_cast<void*>(static_cast<intptr_t>(-4)))) return;   // PER_MONITOR_AWARE_V2
-    }
-    SetProcessDPIAware();
+inline void win_enable_dpi_awareness(bool enabled) {
+    static std::once_flag once;
+    std::call_once(once, [enabled] {
+        if (!enabled) return;
+        using SetContext = BOOL (WINAPI*)(void*);
+        const auto fn = dll_proc<SetContext>(GetModuleHandleW(L"user32.dll"), "SetProcessDpiAwarenessContext");
+        if (fn && fn(reinterpret_cast<void*>(static_cast<intptr_t>(-4)))) return;
+        SetProcessDPIAware();
+    });
+}
+
+inline void win_size_hints(Win32State* s, DWORD style, UINT dpi) {
+    using AdjustForDpi = BOOL (WINAPI*)(LPRECT, DWORD, BOOL, DWORD, UINT);
+    static const auto adjust = dll_proc<AdjustForDpi>(GetModuleHandleW(L"user32.dll"), "AdjustWindowRectExForDpi");
+    auto physical = [&](int width, int height) {
+        RECT r{0, 0, MulDiv(width, int(dpi), 96), MulDiv(height, int(dpi), 96)};
+        if (adjust) adjust(&r, style, FALSE, 0, dpi);
+        else AdjustWindowRectEx(&r, style, FALSE, 0);
+        return r;
+    };
+    auto* o = s->owner;
+    const RECT minimum = physical(o->cfg.min_width, o->cfg.min_height);
+    const RECT maximum = physical(o->cfg.max_width, o->cfg.max_height);
+    o->min_pw = o->cfg.min_width > 0 ? minimum.right - minimum.left : 0;
+    o->min_ph = o->cfg.min_height > 0 ? minimum.bottom - minimum.top : 0;
+    o->max_pw = o->cfg.max_width > 0 ? maximum.right - maximum.left : 0;
+    o->max_ph = o->cfg.max_height > 0 ? maximum.bottom - maximum.top : 0;
 }
 
 inline int win_map_vk(WPARAM vk) {
@@ -15329,6 +15333,7 @@ inline LRESULT CALLBACK win_proc(HWND h, UINT m, WPARAM w, LPARAM l) {
 
     case WM_DPICHANGED: {
         s->owner->scale = float(HIWORD(w)) / 96.0f;
+        win_size_hints(s, DWORD(GetWindowLongPtrW(h, GWL_STYLE)), HIWORD(w));
         win_update_icons(s, HIWORD(w));
         RECT* r = reinterpret_cast<RECT*>(l);
         SetWindowPos(h, nullptr, r->left, r->top, r->right - r->left, r->bottom - r->top,
@@ -15361,23 +15366,23 @@ inline void w32_create(Window* self, const WindowConfig& cfg) {
     const int h = cfg.height > 0 ? cfg.height : 560;
     // high_dpi=false 时**不声明**DPI 感知，让系统整体缩放（字会糊但尺寸可控）。
     // 这是进程级开关，第一个窗口说了算 —— 文档里写明。
-    if (cfg.high_dpi) win_enable_dpi_awareness();
+    win_enable_dpi_awareness(cfg.high_dpi);
 
     Win32State* s = new Win32State();
     s->owner = o;
-    s->icon_path = to_wide(cfg.icon_path);
     o->native = s;
+    s->icon_path = to_wide(cfg.icon_path);
 
     // 字体文件：先注册进本进程（FR_PRIVATE，不污染别的程序），再按解析出的
     // 家族名排版。注册失败不致命 —— 家族名解析不到时上面已经退回 font_family。
     if (!cfg.font_path.empty()) {
         const std::wstring wp = to_wide(cfg.font_path);
         // 私有注册只影响本进程，不广播 WM_FONTCHANGE，避免被其它进程的窗口阻塞。
-        if (AddFontResourceExW(wp.c_str(), FR_PRIVATE, nullptr) > 0) s->private_font_path = wp;
+        s->private_font_path = wp;
+        if (AddFontResourceExW(wp.c_str(), FR_PRIVATE, nullptr) <= 0) s->private_font_path.clear();
     }
 
-    static bool class_registered = false;
-    if (!class_registered) {
+    static const bool class_registered = [] {
         WNDCLASSEXW wc = {};
         wc.cbSize        = sizeof(wc);
         wc.style         = CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS | CS_OWNDC;
@@ -15389,9 +15394,9 @@ inline void w32_create(Window* self, const WindowConfig& cfg) {
                               IMAGE_ICON, GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_SHARED));
         wc.lpszClassName = L"AinoWindowClass";
         wc.hbrBackground = nullptr;
-        RegisterClassExW(&wc);
-        class_registered = true;
-    }
+        return RegisterClassExW(&wc) != 0 || GetLastError() == ERROR_CLASS_ALREADY_EXISTS;
+    }();
+    if (!class_registered) { w32_destroy(self); return; }
 
     UINT sys_dpi = win_dpi_of(nullptr);
     o->scale = float(sys_dpi) / 96.0f;
@@ -15405,21 +15410,7 @@ inline void w32_create(Window* self, const WindowConfig& cfg) {
     AdjustWindowRectEx(&rc, style, FALSE, 0);
     const int win_w = rc.right - rc.left, win_h = rc.bottom - rc.top;
 
-    // 最小 / 最大：换算成**窗口**尺寸（含边框）存起来，WM_GETMINMAXINFO 直接用。
-    // 注意 AdjustWindowRectEx 对 min 是对称的：把客户区尺寸换成窗口尺寸即可。
-    o->min_pw = o->min_ph = o->max_pw = o->max_ph = 0;
-    if (cfg.min_width > 0 || cfg.min_height > 0) {
-        RECT r2 = {0, 0, LONG(float(cfg.min_width) * o->scale), LONG(float(cfg.min_height) * o->scale)};
-        AdjustWindowRectEx(&r2, style, FALSE, 0);
-        o->min_pw = r2.right - r2.left;
-        o->min_ph = r2.bottom - r2.top;
-    }
-    if (cfg.max_width > 0 || cfg.max_height > 0) {
-        RECT r3 = {0, 0, LONG(float(cfg.max_width) * o->scale), LONG(float(cfg.max_height) * o->scale)};
-        AdjustWindowRectEx(&r3, style, FALSE, 0);
-        o->max_pw = r3.right - r3.left;
-        o->max_ph = r3.bottom - r3.top;
-    }
+    win_size_hints(s, style, sys_dpi);
 
     int px = CW_USEDEFAULT, py = CW_USEDEFAULT;
     if (cfg.center) {
@@ -15442,13 +15433,14 @@ inline void w32_create(Window* self, const WindowConfig& cfg) {
     }
 
     o->scale = float(win_dpi_of(hwnd)) / 96.0f;
+    win_size_hints(s, style, win_dpi_of(hwnd));
 
     // 内嵌资源与显式 .ico 都按当前窗口 DPI 分别设置大小图标。
     win_update_icons(s, win_dpi_of(hwnd));
 
     DirectWriteTextRenderer* tr = new DirectWriteTextRenderer(cfg.font_path);
-    tr->init(o->scale, o->theme.font_family, o->theme.font_family_mono);
     o->text = tr;
+    tr->init(o->scale, o->theme.font_family, o->theme.font_family_mono);
     o->ui.impl->text = tr;
 
     RECT cr;
@@ -15760,19 +15752,19 @@ bool Window::try_set_clipboard(const std::string& text) {
 std::string Window::clipboard() const {
     std::string out;
     if (!detail::clipboard_open_retry()) return out;
+    detail::ScopeExit close_clipboard([] { CloseClipboard(); });
     if (HANDLE h = GetClipboardData(CF_UNICODETEXT)) {
         const wchar_t* p = reinterpret_cast<const wchar_t*>(GlobalLock(h));
         if (p) {
+            detail::ScopeExit unlock([&] { GlobalUnlock(h); });
             // 规范要求 NUL 结尾，但真有程序不给 —— 用 GlobalSize 兜个上限，
             // 免得 std::wstring(p) 一路读出去踩到未映射页。
             const size_t cap = GlobalSize(h) / sizeof(wchar_t);
             size_t n = 0;
             while (n < cap && p[n]) ++n;
             out = detail::from_wide(std::wstring(p, n));
-            GlobalUnlock(h);
         }
     }
-    CloseClipboard();
     return out;
 }
 
@@ -16764,6 +16756,7 @@ struct X11State {
     WindowConfig config;
 
     std::string clipboard_text, clipboard_received;
+    ::Window clipboard_requestor = 0;
     bool clipboard_waiting = false, clipboard_done = false, clipboard_ok = false, clipboard_incr = false;
     Atom clipboard_property = 0, clipboard_selection = 0, clipboard_utf8 = 0, clipboard_increment = 0;
     struct ClipboardSend {
@@ -16781,6 +16774,8 @@ struct X11State {
     float wheel = 0.0f;
     int   clicks = 0;
     std::string text_in;
+    unsigned char key_repeat[KEY_COUNT] = {};
+    bool detectable_repeat = false;
     bool  key_down[KEY_COUNT] = {};
     bool  key_pressed[KEY_COUNT] = {};
     bool  key_ctrl[KEY_COUNT]  = {};
@@ -16824,11 +16819,32 @@ inline void x11_clipboard_atoms(X11State* s) {
     s->clipboard_increment = XInternAtom(s->dpy, "INCR", False);
     s->clipboard_property = XInternAtom(s->dpy, "AINO_CLIPBOARD", False);
 }
+inline void x11_end_clipboard_receive(X11State* s) {
+    s->clipboard_waiting = false;
+    if (s->clipboard_requestor) XDestroyWindow(s->dpy, s->clipboard_requestor);
+    s->clipboard_requestor = 0;
+}
+inline bool x11_begin_clipboard_receive(X11State* s) {
+    x11_end_clipboard_receive(s);
+    // A new requestor XID isolates late SelectionNotify/INCR replies without
+    // creating unbounded server-side Atoms. Cancellation destroys the old target.
+    s->clipboard_requestor = XCreateWindow(s->dpy, DefaultRootWindow(s->dpy), 0, 0, 1, 1,
+        0, 0, InputOnly, CopyFromParent, 0, nullptr);
+    if (!s->clipboard_requestor) return false;
+    XSelectInput(s->dpy, s->clipboard_requestor, PropertyChangeMask);
+    s->clipboard_received.clear();
+    s->clipboard_done = s->clipboard_ok = s->clipboard_incr = false;
+    s->clipboard_waiting = true;
+    XConvertSelection(s->dpy, s->clipboard_selection, s->clipboard_utf8,
+        s->clipboard_property, s->clipboard_requestor, CurrentTime);
+    XFlush(s->dpy);
+    return true;
+}
 inline Bool x11_clipboard_filter(Display*, XEvent* e, XPointer arg) {
     auto* s = reinterpret_cast<X11State*>(arg);
     if (e->type == SelectionRequest || e->type == SelectionNotify || e->type == SelectionClear) return True;
     if (e->type != PropertyNotify) return False;
-    if (e->xproperty.window == s->win && e->xproperty.atom == s->clipboard_property) return True;
+    if (e->xproperty.window == s->clipboard_requestor && e->xproperty.atom == s->clipboard_property) return True;
     for (const auto& send : s->clipboard_sends)
         if (send.window == e->xproperty.window && send.property == e->xproperty.atom) return True;
     return False;
@@ -16903,16 +16919,18 @@ inline bool x11_clipboard_event(X11State* s, XEvent& event) {
         }
     }
     const bool notify = event.type == SelectionNotify && s->clipboard_waiting
-        && event.xselection.requestor == s->win && event.xselection.selection == selection;
+        && event.xselection.requestor == s->clipboard_requestor && event.xselection.selection == selection
+        && event.xselection.target == utf8
+        && (!event.xselection.property || event.xselection.property == s->clipboard_property);
     const bool next = event.type == PropertyNotify && s->clipboard_waiting && s->clipboard_incr
-        && event.xproperty.window == s->win && event.xproperty.atom == s->clipboard_property
+        && event.xproperty.window == s->clipboard_requestor && event.xproperty.atom == s->clipboard_property
         && event.xproperty.state == PropertyNewValue;
     if (!notify && !next) return false;
     if (notify && !event.xselection.property) { s->clipboard_done = true; return true; }
     Atom type = 0; int format = 0;
     unsigned long count = 0, remaining = 0;
     unsigned char* data = nullptr;
-    const int rc = XGetWindowProperty(s->dpy, s->win, s->clipboard_property, 0, long(limit / 4),
+    const int rc = XGetWindowProperty(s->dpy, s->clipboard_requestor, s->clipboard_property, 0, long(limit / 4),
         True, AnyPropertyType, &type, &format, &count, &remaining, &data);
     ScopeExit release([&] { if (data) XFree(data); });
     if (rc != Success || remaining || (type != incr && (format != 8 || type != utf8))) {
@@ -16923,7 +16941,7 @@ inline bool x11_clipboard_event(X11State* s, XEvent& event) {
             s->clipboard_done = true; return true;
         }
         s->clipboard_incr = true;
-        XDeleteProperty(s->dpy, s->win, s->clipboard_property);
+        XDeleteProperty(s->dpy, s->clipboard_requestor, s->clipboard_property);
     } else if (count <= limit - s->clipboard_received.size()) {
         if (count) s->clipboard_received.append(reinterpret_cast<const char*>(data), size_t(count));
         if (!s->clipboard_incr || !count) { s->clipboard_ok = true; s->clipboard_done = true; }
@@ -17192,13 +17210,13 @@ inline void x11_feed_input(X11State* s) {
     in.click_count = s->clicks;
     in.text_input = s->text_in;
     for (int i = 0; i < KEY_COUNT; ++i) {
-        in.key_down[i] = s->key_down[i]; in.key_pressed[i] = s->key_pressed[i];
+        in.key_down[i] = s->key_down[i]; in.key_pressed[i] = s->key_pressed[i]; in.key_repeat[i] = s->key_repeat[i];
         in.key_ctrl[i] = s->key_ctrl[i]; in.key_shift[i] = s->key_shift[i]; in.key_alt[i] = s->key_alt[i];
     }
     in.dragging = s->btn_down[0];
     for (int i = 0; i < 3; ++i) { s->btn_pressed[i] = false; s->btn_released[i] = false; }
     s->wheel = 0.0f; s->clicks = 0; s->text_in.clear();
-    for (int i = 0; i < KEY_COUNT; ++i) s->key_pressed[i] = false;
+    for (int i = 0; i < KEY_COUNT; ++i) { s->key_pressed[i] = false; s->key_repeat[i] = 0; }
 }
 
 inline std::vector<unsigned char> x11_property(Display* dpy, ::Window win, Atom name, Atom expected) {
@@ -17335,7 +17353,7 @@ inline bool x11_handle(X11State* s, XEvent& e) {
                 s->key_ctrl[k]  = s->key_down[KEY_CTRL];
                 s->key_shift[k] = s->key_down[KEY_SHIFT];
                 s->key_alt[k]   = s->key_down[KEY_ALT];
-            }
+            } else if (s->key_repeat[k] < 255) ++s->key_repeat[k];
             s->key_down[k] = true;
         }
         if (s->ic) {
@@ -17362,6 +17380,12 @@ inline bool x11_handle(X11State* s, XEvent& e) {
         break;
     }
     case KeyRelease: {
+        if (!s->detectable_repeat && XEventsQueued(s->dpy, QueuedAfterReading)) {
+            XEvent next{};
+            XPeekEvent(s->dpy, &next);
+            if (next.type == KeyPress && next.xkey.window == e.xkey.window && next.xkey.keycode == e.xkey.keycode
+                && next.xkey.time == e.xkey.time && next.xkey.window == e.xkey.window) break;
+        }
         KeySym ks = XLookupKeysym(&e.xkey, 0);
         int k = x11_map_keysym(ks);
         if (k > 0 && k < KEY_COUNT) s->key_down[k] = false;
@@ -17407,7 +17431,9 @@ inline bool x11_handle(X11State* s, XEvent& e) {
         s->window_focused = false;
         if (s->ic && s->im_focused) { XUnsetICFocus(s->ic); s->im_focused = false; }
         for (int i = 0; i < 3; ++i) s->btn_down[i] = s->btn_pressed[i] = s->btn_released[i] = false;
-        for (int i = 0; i < KEY_COUNT; ++i) s->key_down[i] = false;
+        for (int i = 0; i < KEY_COUNT; ++i) {
+            s->key_down[i] = s->key_pressed[i] = false; s->key_repeat[i] = 0;
+        }
         o->ui.impl->active = 0;
         o->need_frame = true;
         break;
@@ -17443,9 +17469,9 @@ inline void x11_set_title(Display* dpy, ::Window win, const std::string& utf8) {
 inline void x11_create(Window* self, const WindowConfig& cfg) {
     Window::Impl* o = self->impl;
     X11State* s = new X11State();
-    s->config = cfg;
     s->owner = o;
     o->native = s;
+    s->config = cfg;
 
     setlocale(LC_ALL, "");
     s->dpy = XOpenDisplay(nullptr);
@@ -17530,6 +17556,8 @@ inline void x11_create(Window* self, const WindowConfig& cfg) {
                  PropertyChangeMask | ExposureMask | StructureNotifyMask | PointerMotionMask |
                  ButtonPressMask | ButtonReleaseMask | KeyPressMask | KeyReleaseMask |
                  EnterWindowMask | LeaveWindowMask | FocusChangeMask);
+    Bool detectable = False;
+    if (XkbSetDetectableAutoRepeat(s->dpy, True, &detectable)) s->detectable_repeat = detectable != False;
     s->wm_delete = XInternAtom(s->dpy, "WM_DELETE_WINDOW", False);
     s->wm_protocols = XInternAtom(s->dpy, "WM_PROTOCOLS", False);
     x11_init_sync(s);
@@ -17587,9 +17615,9 @@ inline void x11_create(Window* self, const WindowConfig& cfg) {
     XFlush(s->dpy);
 
     UnixTextRenderer* tr = new UnixTextRenderer();
+    o->text = tr;
     tr->init(o->scale, o->theme.font_family, o->theme.font_family_mono);
     tr->set_drawable(s->dpy, s->win, s->gc);
-    o->text = tr;
     o->ui.impl->text = tr;
 
     x11_create_backbuffer(s, w, h);
@@ -17694,14 +17722,8 @@ std::string Window::clipboard() const {
     const auto owner = XGetSelectionOwner(s->dpy, s->clipboard_selection);
     if (!owner) return {};
     if (owner == s->win) return s->clipboard_text;
-    s->clipboard_received.clear(); s->clipboard_done = s->clipboard_ok = s->clipboard_incr = false;
-    s->clipboard_waiting = true;
-    detail::ScopeExit reset([&] {
-        s->clipboard_waiting = false; XDeleteProperty(s->dpy, s->win, s->clipboard_property);
-    });
-    XConvertSelection(s->dpy, s->clipboard_selection, s->clipboard_utf8,
-        s->clipboard_property, s->win, CurrentTime);
-    XFlush(s->dpy);
+    if (!detail::x11_begin_clipboard_receive(s)) return {};
+    detail::ScopeExit reset([&] { detail::x11_end_clipboard_receive(s); });
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
     while (!s->clipboard_done && std::chrono::steady_clock::now() < deadline) {
         // 同线程的选区 owner 可能在另一个 Display 连接上；一起服务协议以免互等超时。
@@ -20510,8 +20532,12 @@ inline void cocoa_create(Window* self, const WindowConfig& cfg) {
     id window = oc_send<id>(oc_send<id>(objc_getClass("NSWindow"), sel_registerName("alloc")),
                             sel_registerName("initWithContentRect:styleMask:backing:defer:"),
                             rect, style_mask, (unsigned long)2, (BOOL)NO);
+    s->window = window;
+    if (!window) { cocoa_destroy(self); return; }
     id view = oc_send<id>(oc_send<id>(view_cls, sel_registerName("alloc")),
                           sel_registerName("initWithFrame:"), rect);
+    s->view = view;
+    if (!view) { cocoa_destroy(self); return; }
     cocoa_view_map()[reinterpret_cast<void*>(view)] = s;
     oc_send<void>(view, sel_registerName("setWantsLayer:"), (BOOL)YES);
     oc_send<void>(window, sel_registerName("setContentView:"), view);
@@ -20557,13 +20583,11 @@ inline void cocoa_create(Window* self, const WindowConfig& cfg) {
     oc_send<void>(window, sel_registerName("makeKeyAndOrderFront:"), (id)nullptr);
     oc_send<void>(app, sel_registerName("activateIgnoringOtherApps:"), (BOOL)YES);
 
-    s->window = window;
-    s->view = view;
     o->scale = 1.0f;
 
     CoreTextRenderer* tr = new CoreTextRenderer();
-    tr->init(o->scale, o->theme.font_family, o->theme.font_family_mono);
     o->text = tr;
+    tr->init(o->scale, o->theme.font_family, o->theme.font_family_mono);
     o->ui.impl->text = tr;
 
     cocoa_sync_geometry(s);
@@ -20721,10 +20745,7 @@ void Window::request_clipboard(std::function<void(std::string)> complete) {
     detail::x11_clipboard_atoms(s);
     const auto owner = XGetSelectionOwner(s->dpy, s->clipboard_selection);
     if (!owner || owner == s->win) { impl->finish_clipboard(owner ? s->clipboard_text : std::string()); return; }
-    s->clipboard_received.clear(); s->clipboard_done = s->clipboard_ok = s->clipboard_incr = false;
-    s->clipboard_waiting = true;
-    XConvertSelection(s->dpy, s->clipboard_selection, s->clipboard_utf8, s->clipboard_property, s->win, CurrentTime);
-    XFlush(s->dpy);
+    if (!detail::x11_begin_clipboard_receive(s)) { impl->finish_clipboard({}); return; }
 #elif defined(AINO_PLATFORM_WAYLAND)
     auto* s = static_cast<detail::WaylandState*>(impl->native);
     std::string mime;
@@ -20746,6 +20767,14 @@ void Window::request_clipboard(std::function<void(std::string)> complete) {
 }
 
 namespace detail {
+inline void cancel_clipboard_receive(Window::Impl* o) {
+#ifdef AINO_PLATFORM_X11
+    auto* s = static_cast<X11State*>(o->native);
+    if (s && s->dpy) x11_end_clipboard_receive(s);
+#else
+    (void)o;
+#endif
+}
 inline void service_clipboard(Window::Impl* o) {
     if (!o->clipboard_complete) return;
     const bool expired = std::chrono::steady_clock::now() >= o->clipboard_deadline;
@@ -20753,8 +20782,6 @@ inline void service_clipboard(Window::Impl* o) {
     auto* s = static_cast<X11State*>(o->native);
     if (s->clipboard_done || expired) {
         auto result = !expired && s->clipboard_ok ? std::move(s->clipboard_received) : std::string();
-        s->clipboard_waiting = false;
-        XDeleteProperty(s->dpy, s->win, s->clipboard_property);
         o->finish_clipboard(std::move(result));
     }
 #elif defined(AINO_PLATFORM_WAYLAND)

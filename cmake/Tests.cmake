@@ -51,10 +51,13 @@ if(WIN32)
     endforeach()
     aino_add_test(clip NATIVE tools/probe/clip_probe.cpp)
     aino_add_test(edit NATIVE tools/probe/edit_probe.cpp)
+    aino_add_test(cfg NATIVE tools/probe/cfg_probe.cpp)
 endif()
 
-add_test(NAME gallery_bench COMMAND ${CMAKE_COMMAND}
-    "-DEXE=$<TARGET_FILE:aino_gallery>" -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/GalleryBench.cmake")
-file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/test-output/gallery_bench")
-set_tests_properties(gallery_bench PROPERTIES LABELS native RUN_SERIAL TRUE TIMEOUT 45
-    WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/test-output/gallery_bench")
+if(TARGET aino_gallery)
+    add_test(NAME gallery_bench COMMAND ${CMAKE_COMMAND}
+        "-DEXE=$<TARGET_FILE:aino_gallery>" -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/GalleryBench.cmake")
+    file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/test-output/gallery_bench")
+    set_tests_properties(gallery_bench PROPERTIES LABELS native RUN_SERIAL TRUE TIMEOUT 45
+        WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/test-output/gallery_bench")
+endif()

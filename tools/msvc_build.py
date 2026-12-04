@@ -26,7 +26,10 @@ def _find_vs_root():
 
 VS_ROOT = _find_vs_root()
 VCVARS = os.path.join(VS_ROOT, "VC", "Auxiliary", "Build", "vcvars64.bat")
-CMAKE = os.environ.get("AINO_CMAKE") or shutil.which("cmake") or r"C:\Program Files\CMake\bin\cmake.exe"
+CMAKE = (os.environ.get("AINO_CMAKE") or shutil.which("cmake")
+         or next((path for path in (
+             os.path.join(VS_ROOT, "Common7", "IDE", "CommonExtensions", "Microsoft", "CMake", "CMake", "bin", "cmake.exe"),
+             r"C:\Program Files\CMake\bin\cmake.exe") if os.path.isfile(path)), "cmake"))
 
 # 关键：给 cmd.exe 一份干净的 Windows 环境，避免 PATH 里的 Git usr/bin
 # 让批处理内的 find / sort 等命令解析到 Unix 版本，从而导致输出失真。

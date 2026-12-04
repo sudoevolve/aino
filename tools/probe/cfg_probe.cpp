@@ -123,11 +123,38 @@ static void test_not_resizable() {
     win.close();
 }
 
+static void test_dpi_constraints() {
+    aino::WindowConfig cfg;
+    cfg.min_width = 400; cfg.min_height = 280;
+    cfg.max_width = 900; cfg.max_height = 0;
+    aino::Window window(cfg);
+    if (!window.ok()) { check(false, "DPI constraint window created"); return; }
+    auto* state = static_cast<aino::detail::Win32State*>(window.impl->native);
+    const DWORD style = DWORD(GetWindowLongPtrW(state->hwnd, GWL_STYLE));
+    using Adjust = BOOL (WINAPI*)(LPRECT, DWORD, BOOL, DWORD, UINT);
+    const auto adjust = aino::detail::dll_proc<Adjust>(GetModuleHandleW(L"user32.dll"), "AdjustWindowRectExForDpi");
+    for (UINT dpi : {96u, 144u, 192u, 96u}) {
+        RECT proposed{};
+        GetWindowRect(state->hwnd, &proposed);
+        SendMessageW(state->hwnd, WM_DPICHANGED, MAKEWPARAM(dpi, dpi), reinterpret_cast<LPARAM>(&proposed));
+        RECT expected{0, 0, MulDiv(400, int(dpi), 96), MulDiv(280, int(dpi), 96)};
+        if (adjust) adjust(&expected, style, FALSE, 0, dpi);
+        else AdjustWindowRectEx(&expected, style, FALSE, 0);
+        MINMAXINFO hints{};
+        SendMessageW(state->hwnd, WM_GETMINMAXINFO, 0, reinterpret_cast<LPARAM>(&hints));
+        check(hints.ptMinTrackSize.x == expected.right - expected.left
+            && hints.ptMinTrackSize.y == expected.bottom - expected.top,
+            "DPI message updates logical minimum with non-client frame");
+        check(window.impl->max_ph == 0 && window.impl->max_pw > 0, "unbounded height stays independent of bounded width");
+    }
+}
+
 int main() {
     test_font_name();
     test_min_max();
     test_center();
     test_not_resizable();
+    test_dpi_constraints();
     std::printf("=== 通过 %d 项，失败 %d 项 ===\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }
