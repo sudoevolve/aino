@@ -23343,6 +23343,52 @@ inline SystemIconMask load_system_icon(SystemIcon icon, int size) {
             line(6.5f, 6.5f, 15.5f, 6.5f, 1.6f);
             line(6.5f, 6.5f, 6.5f, 15.5f, 1.6f);
             break;
+        case SystemIcon::Folder:    // 文件夹：顶部标签 + 简洁折线外框
+            line(4.5f, 6.5f, 9.6f, 6.5f, 1.8f);
+            line(9.6f, 6.5f, 11.4f, 8.6f, 1.8f);
+            line(11.4f, 8.6f, 19.5f, 8.6f, 1.8f);
+            line(19.5f, 8.6f, 19.5f, 17.8f, 1.8f);
+            line(19.5f, 17.8f, 4.5f, 17.8f, 1.8f);
+            line(4.5f, 17.8f, 4.5f, 6.5f, 1.8f);
+            break;
+        case SystemIcon::Star: {    // 五角星描边（与 Windows 0xE734 / SF Symbols star 视觉一致）
+            float vx[10], vy[10];
+            for (int i = 0; i < 10; ++i) {
+                const float a = -float(M_PI) * 0.5f + float(i) * float(M_PI) / 5.0f;
+                const float r = (i & 1) ? 3.5f : 8.1f;
+                vx[i] = 12.0f + r * std::cos(a);
+                vy[i] = 12.3f + r * std::sin(a);
+            }
+            for (int i = 0; i < 10; ++i) line(vx[i], vy[i], vx[(i + 1) % 10], vy[(i + 1) % 10], 1.7f);
+            break;
+        }
+        case SystemIcon::Chart:     // 柱状榜单：三根递增圆角柱 + 基准线
+            raster_rrect(cv, Rect(5.2f * u, 12.8f * u, 3.0f * u, 5.7f * u), white, 1.0f * u);
+            raster_rrect(cv, Rect(10.5f * u, 8.8f * u, 3.0f * u, 9.7f * u), white, 1.0f * u);
+            raster_rrect(cv, Rect(15.8f * u, 5.5f * u, 3.0f * u, 13.0f * u), white, 1.0f * u);
+            line(4.2f, 18.8f, 19.8f, 18.8f, 1.6f);
+            break;
+        case SystemIcon::Trash:     // 垃圾桶：盖 + 提手 + 桶身 + 竖纹
+            line(5.2f, 7.2f, 18.8f, 7.2f, 1.8f);
+            line(9.5f, 4.8f, 14.5f, 4.8f, 1.8f);
+            line(9.5f, 4.8f, 9.5f, 7.2f, 1.6f);
+            line(14.5f, 4.8f, 14.5f, 7.2f, 1.6f);
+            line(6.8f, 7.2f, 7.6f, 18.6f, 1.7f);
+            line(17.2f, 7.2f, 16.4f, 18.6f, 1.7f);
+            line(7.6f, 18.6f, 16.4f, 18.6f, 1.7f);
+            line(10.4f, 10.4f, 10.7f, 15.8f, 1.5f);
+            line(13.6f, 10.4f, 13.3f, 15.8f, 1.5f);
+            break;
+        case SystemIcon::Warning:   // 警告：三角框 + 感叹号
+            line(12.0f, 4.6f, 4.4f, 18.6f, 1.8f);
+            line(12.0f, 4.6f, 19.6f, 18.6f, 1.8f);
+            line(4.4f, 18.6f, 19.6f, 18.6f, 1.8f);
+            line(12.0f, 9.6f, 12.0f, 13.8f, 1.8f);
+            dot(12.0f, 16.3f, 1.1f);
+            break;
+        case SystemIcon::Loader:
+            raster_arc(cv, 12 * u, 12 * u, 7.4f * u, 2.0f * u, white, -float(M_PI) * 0.5f, float(M_PI) * 1.5f, 0.0f);
+            break;
         default: return mask;
     }
     // 临时画布黑底白字：画过的地方 R = 覆盖度×255，直接当 8bit 掩膜搬走
