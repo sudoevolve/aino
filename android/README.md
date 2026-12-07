@@ -36,3 +36,10 @@ FreeType 在首次构建时下载，不需要手动编译或安装运行库。
 连接开启 USB 调试的设备，模拟器可加 `--abi x86_64`。当前使用本机调试签名。
 
 高级接入和功能边界见 [Android 接入](../docs/wiki/16-android.md)。
+
+## 输入法桥版本匹配
+
+`aino.hpp` 与 `AinoImeView.java` 必须一起更新。桥的 native 回调和
+`attach/showIme/hideIme/detach` 都携带当前窗口的 `long generation`；
+旧 Activity 的异步回调会被拒绝。删除通过 `imeDeleteSurrounding` 传递选区两侧的
+实际长度，区分 UTF-16 单元和 Unicode 码点；提交与删除按到达顺序应用。
