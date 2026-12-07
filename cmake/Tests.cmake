@@ -58,3 +58,5 @@ add_test(NAME gallery_bench COMMAND ${CMAKE_COMMAND}
 file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/test-output/gallery_bench")
 set_tests_properties(gallery_bench PROPERTIES LABELS native RUN_SERIAL TRUE TIMEOUT 45
     WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/test-output/gallery_bench")
+
+aino_add_test(ime_edits tools/probe/ime_edits_probe.cpp)
