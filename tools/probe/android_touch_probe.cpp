@@ -23,12 +23,22 @@ int main() {
     check(in.touch_scrolling && !in.pointer_hover && !in.down[0],"scroll suppresses press and hover");
     check(!owner.ui.impl->active && in.wheel < 0,"scroll cancels capture and routes wheel");
     check(!owner.ui.hovered({0,0,1200,848}),"no hot card beneath scrolling finger");
+    check(owner.ui.pointer_available() && owner.ui.input().wheel < 0,"scroll routing survives hover suppression");
     android_touch_move(&state,500,1790); // returning near the origin must not click
     android_touch_end(&state,false,1790);
     android_feed_input(&state);
     check(!in.released[0] && !in.pointer_hover,"scroll release cannot become click");
     android_feed_input(&state);
     check(!in.pointer_hover,"no sticky mouse hover after touch release");
+    check(!owner.ui.hovered({0,0,1200,848}) && !owner.ui.pointer_available(),"lifted touch leaves no hover");
+    android_touch_begin(&state,500,1800);
+    android_touch_move(&state,510,1200); // DOWN and MOVE may arrive before one UI frame.
+    android_feed_input(&state);
+    auto hit = interact(owner.ui.impl,456,{0,0,1200,848},true);
+    check(!in.pressed[0] && !hit.pressed && !hit.hovered && !owner.ui.impl->active,
+          "batched scroll cannot reacquire a control");
+    android_touch_end(&state,false,1200);
+    android_feed_input(&state);
     android_touch_begin(&state,500,400);
     android_feed_input(&state);
     android_touch_end(&state,false,400);
@@ -41,5 +51,9 @@ int main() {
     android_touch_end(&state,true,410);
     android_feed_input(&state);
     check(!in.down[0] && !in.released[0],"cancel never clicks");
+    android_touch_begin(&state,500,400);
+    android_touch_end(&state,true,400);
+    android_feed_input(&state);
+    check(!in.pressed[0] && !in.released[0],"batched cancellation drops pending press");
     std::puts("PASS Android touch coordinates, scroll cancellation, tap, horizontal drag and release");
 }
