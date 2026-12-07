@@ -1370,6 +1370,10 @@ struct Input {
      * @brief 当前指针逻辑坐标；已除以 DPI 缩放。
      */
     Vec2 mouse;                 // 逻辑坐标（已除以 DPI 缩放）
+    // Touch has no persistent mouse hover. During a scroll coordinates still
+    // follow the finger for wheel routing, but controls must not become hot.
+    bool pointer_hover = true;
+    bool touch_scrolling = false;
     /**
      * @brief 上一帧指针逻辑坐标。
      */
@@ -21641,12 +21645,11 @@ inline void android_touch_begin(AndroidState* s, float px, float py) {
 // 的自然漂移常达 10~15px，阈值太小会把"想点击"误判成"想滚动"—— 表现是
 // 按下有反馈、抬手却不生效（多点几次才中，且状态直接跳变、跳过动画）。
 inline constexpr float kAinoTouchSlop = 24.0f;
-// 纵向位移超过它的两倍才算"真的在滚动"，否则仍按点击处理（滚动一格约 60px，
-// 滑不到半格不构成滚动意图）。
-inline constexpr float kAinoScrollCancel = 48.0f;
 
 inline void android_touch_move(AndroidState* s, float px, float py) {
     const float ds = s->owner->scale / s->render_scale;
+    s->mx = px;
+    s->my = py;
     if (!s->btn_down[0] && s->gesture_axis != 1) { s->mx = px; s->my = py; return; }
     const float dx = px - s->touch_start_x, dy = py - s->touch_start_y;
     if (s->gesture_axis == 0) {
@@ -21662,8 +21665,6 @@ inline void android_touch_move(AndroidState* s, float px, float py) {
             s->gesture_axis = 1;   // 竖向 → 滚动：控件不再"按住"
             s->touch_scroll = true;
             s->btn_down[0] = false;   // 但保留 btn_pressed 边沿（见字段注释）
-            s->mx = s->touch_start_x;
-            s->my = s->touch_start_y;
         } else {
             s->gesture_axis = 2;   // 横向 → 保持按压拖动（滑块、拖动条跟手）。
         }
@@ -21680,12 +21681,9 @@ inline void android_touch_move(AndroidState* s, float px, float py) {
 
 inline void android_touch_end(AndroidState* s, bool cancel, float py) {
     if (!cancel) {
-        // 竖向滑动但幅度很小（不足一格滚动）→ 仍算点击：滚动模式只是为了
-        // 让控件别跟着手指走，抬手时按总位移把点击补回来。
-        const float ds = s->owner->scale / s->render_scale;
-        const bool scrolled_away = s->touch_scroll
-            && std::fabs(py - s->touch_start_y) > kAinoScrollCancel * ds;
-        if (!s->touch_scroll || !scrolled_away) {
+        // Once scrolling owns the gesture, UP must never become a click, even
+        // if the finger returns near the starting point.
+        if (!s->touch_scroll) {
             s->btn_released[0] = true;
             s->ime_tap_rearm = true;   // 一次点击完成：可能意图唤出键盘（由 ime_pos 决定）
         }
@@ -21712,6 +21710,7 @@ inline int32_t android_handle_input(AndroidApp* app, AInputEvent* e) {
             case AMOTION_EVENT_ACTION_POINTER_DOWN:
                 if (s->gesture_axis != 1) {   // 第二根手指：一律转入滚动
                     s->gesture_axis = 1;
+                    s->touch_scroll = true;
                     s->btn_down[0] = false;
                     s->btn_pressed[0] = false;
                     s->touch_last_y = py;
@@ -21721,6 +21720,7 @@ inline int32_t android_handle_input(AndroidApp* app, AInputEvent* e) {
                 android_touch_move(s, px, py);
                 break;
             case AMOTION_EVENT_ACTION_UP:
+                s->mx = px; s->my = py;
                 android_touch_end(s, false, py);
                 break;
             case AMOTION_EVENT_ACTION_POINTER_UP: {
@@ -21831,6 +21831,9 @@ inline void android_feed_input(AndroidState* s) {
     in.mouse = Vec2(s->mx / ds, (s->my + float(s->ime_pan) / s->render_scale) / ds);
     in.mouse_prev = prev;
     in.mouse_delta = Vec2(in.mouse.x - prev.x, in.mouse.y - prev.y);
+    in.touch_scrolling = s->touch_scroll || (s->wheel != 0.f && !s->btn_down[0]);
+    in.pointer_hover = !in.touch_scrolling && (s->btn_down[0] || s->btn_released[0]);
+    if (in.touch_scrolling) { u->active = 0; u->active_scope_id = 0; }
     for (int i = 0; i < 3; ++i) { in.pressed[i] = s->btn_pressed[i]; in.released[i] = s->btn_released[i]; in.down[i] = s->btn_down[i]; }
     in.wheel = s->wheel;
     in.double_click = (s->clicks >= 2);
