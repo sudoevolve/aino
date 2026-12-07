@@ -106,3 +106,11 @@ target_compile_options(aino_android_touch_probe PRIVATE -ffunction-sections -fda
 target_link_options(aino_android_touch_probe PRIVATE -Wl,--gc-sections)
 target_link_libraries(aino_android_touch_probe PRIVATE ${ANDROID_LIB} ${LOG_LIB})
 endif()
+
+if(EXISTS "${AINO_ROOT}/tools/probe/android_icons_probe.cpp")
+add_executable(aino_android_icons_probe EXCLUDE_FROM_ALL ${AINO_ROOT}/tools/probe/android_icons_probe.cpp)
+target_include_directories(aino_android_icons_probe PRIVATE ${AINO_ROOT} ${FT_SOURCE_DIR}/include)
+target_compile_options(aino_android_icons_probe PRIVATE -ffunction-sections -fdata-sections)
+target_link_options(aino_android_icons_probe PRIVATE -Wl,--gc-sections)
+target_link_libraries(aino_android_icons_probe PRIVATE ${ANDROID_LIB} ${LOG_LIB})
+endif()

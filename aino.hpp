@@ -3759,6 +3759,7 @@ int system_icon_worker_entry(int argc, char** argv);
 #elif defined(AINO_PLATFORM_ANDROID)
 #  include <unistd.h>
 #  include <time.h>
+#  include <sys/system_properties.h>
 #  include <android/log.h>
 #  include <android/looper.h>
 #  include <android/input.h>
@@ -6997,6 +6998,8 @@ struct Ui::Impl {
     Cursor cursor = Cursor::Arrow;
     // AINO_PROF=1 时按图元分项累计耗时，定位"这一帧花在哪"。
     bool     prof_on = false;
+    uint64_t pf_image_us = 0, pf_shadow_us = 0, pf_blur_us = 0;
+    uint32_t pf_image_n = 0, pf_shadow_n = 0, pf_blur_n = 0;
     uint64_t pf_fill_us = 0, pf_stroke_us = 0, pf_text_us = 0, pf_circle_us = 0;
     uint32_t pf_fill_n = 0, pf_stroke_n = 0, pf_text_n = 0, pf_circle_n = 0;
     // 面积/字符数：用来分"面积大"还是"每像素慢" —— 只有耗时没有面积，
@@ -8059,6 +8062,7 @@ void Ui::fill_rect(const Rect& r, const Color& c, float radius) {
 }
 
 void Ui::draw_image(const Image& image, const Rect& box) {
+    detail::ProfTick _pt(&impl->pf_image_us, &impl->pf_image_n, impl->prof_on);
     if (!image.valid() || box.empty()) return;
     if (impl->measure_on) { impl->measure_add(box); return; }
     if (!impl->canvas) return;
@@ -8240,6 +8244,7 @@ void Ui::inner_shadow(const Rect& r, const Color& c, float radius, float blur, f
 
 void Ui::fill_rect_grad(const Rect& r, const Color& top, const Color& bottom,
                                float radius, float smooth) {
+    detail::ProfTick _pt(&impl->pf_fill_us, &impl->pf_fill_n, impl->prof_on);
     if (impl->measure_on) { if (!r.empty()) impl->measure_add(r); return; }
     if (!impl->canvas || r.empty()) return;
     if (top.a == 0 && bottom.a == 0) return;
@@ -8315,6 +8320,7 @@ void Ui::draw_line(float x0, float y0, float x1, float y1, const Color& c, float
 }
 
 void Ui::drop_shadow(const Rect& r, float radius, float blur, const Color& c, float dy) {
+    detail::ProfTick _pt(&impl->pf_shadow_us, &impl->pf_shadow_n, impl->prof_on);
     if (impl->measure_on) {
         if (c.a != 0) impl->measure_add(Rect(r.x - blur, r.y - blur + dy,
                                              r.w + blur * 2.0f, r.h + blur * 2.0f));
@@ -8331,6 +8337,7 @@ void Ui::drop_shadow(const Rect& r, float radius, float blur, const Color& c, fl
 //  背景模糊 / 玻璃面板
 // -----------------------------------------------------------------------------
 void Ui::backdrop_blur(const Rect& r, float radius, float blur) {
+    detail::ProfTick _pt(&impl->pf_blur_us, &impl->pf_blur_n, impl->prof_on);
     if (impl->measure_on) { if (!r.empty()) impl->measure_add(r); return; }
     if (!impl->canvas || r.empty() || blur < 0.8f) return;
     // 旋转时不做：模糊要按"屏幕空间的一块矩形"采样，跟着转就不是那块像素了。
@@ -21151,6 +21158,8 @@ struct AndroidState {
     int pw = 0, ph = 0;                 // surface 物理像素
     float device_scale = 1.0f;          // 密度 / 160（render_scale 之前的原始值）
     float render_scale = 1.0f;
+    bool profile = false;
+    uint64_t profile_frame = 0;
 
     // 输入缓存：字段与 X11State 同构，坐标为窗口物理像素，feed 时统一除 scale。
     float mx = -1e6f, my = -1e6f;
@@ -21904,6 +21913,10 @@ inline void android_create(Window* self, const WindowConfig& cfg) {
         return;
     }
     auto* s = new AndroidState();
+    char profile_property[PROP_VALUE_MAX]{};
+    __system_property_get("debug.aino.profile", profile_property);
+    s->profile = profile_property[0] == '1';
+    if (s->profile) o->ui.impl->prof_on = true;
     s->owner = o;
     s->app = app;
     s->paused = app->activity_paused;
@@ -22046,6 +22059,18 @@ void Window::render() {
     if (!s->surface || s->paused) return;
     if (o->ui.impl->frame_open) { o->need_frame = true; return; }
 
+    auto profile_now = []() -> uint64_t {
+        timespec value{}; clock_gettime(CLOCK_MONOTONIC,&value);
+        return uint64_t(value.tv_sec)*1000000u + uint64_t(value.tv_nsec/1000);
+    };
+    const uint64_t profile_start = s->profile ? profile_now() : 0;
+    uint64_t profile_lock = 0, profile_ui = 0, profile_copy = 0;
+    bool profile_content = false;
+    if (s->profile) {
+        auto* p = o->ui.impl;
+        p->pf_image_us = p->pf_blur_us = p->pf_fill_us = p->pf_text_us = p->pf_shadow_us = 0;
+    }
+
     timespec ts{};
     clock_gettime(CLOCK_MONOTONIC, &ts);
     const uint64_t now = uint64_t(ts.tv_sec) * 1000u + uint64_t(ts.tv_nsec / 1000000);
@@ -22071,19 +22096,33 @@ void Window::render() {
     }
 
     ANativeWindow_Buffer buffer;
+    const uint64_t lock_started = s->profile ? profile_now() : 0;
     if (ANativeWindow_lock(s->surface, &buffer, nullptr) != 0 || !buffer.bits) {
         static int lock_fails = 0;
         if (lock_fails++ < 3) aino::android_diag("ANativeWindow_lock FAILED (第 %d 次)", lock_fails);
         o->need_frame = true;   // BufferQueue 偶发拒锁，下一帧重试
         return;
     }
+    if (s->profile) profile_lock = profile_now()-lock_started;
     o->canvas.px = static_cast<uint8_t*>(buffer.bits);
     o->canvas.w = buffer.width;
     o->canvas.h = buffer.height;
     o->canvas.stride = buffer.stride * 4;   // stride 是**像素**，不是字节
-    detail::ScopeExit present([o, s] {
+    detail::ScopeExit present([&] {
+        const uint64_t post_started = s->profile ? profile_now() : 0;
         ANativeWindow_unlockAndPost(s->surface);
         o->canvas.px = nullptr;
+        if (s->profile) {
+            const uint64_t ended = profile_now();
+            const auto* p = o->ui.impl;
+            __android_log_print(ANDROID_LOG_INFO,"aino-perf",
+                "frame=%llu size=%dx%d full=%d total_us=%llu lock_us=%llu ui_us=%llu copy_us=%llu post_us=%llu image_us=%llu blur_us=%llu fill_us=%llu text_us=%llu shadow_us=%llu",
+                (unsigned long long)++s->profile_frame,o->canvas.w,o->canvas.h,int(profile_content),
+                (unsigned long long)(ended-profile_start),(unsigned long long)profile_lock,
+                (unsigned long long)profile_ui,(unsigned long long)profile_copy,(unsigned long long)(ended-post_started),
+                (unsigned long long)p->pf_image_us,(unsigned long long)p->pf_blur_us,
+                (unsigned long long)p->pf_fill_us,(unsigned long long)p->pf_text_us,(unsigned long long)p->pf_shadow_us);
+        }
     });
 
     // 只有纯键盘平移才复用内容；控件动画和定时重绘仍完整调用应用。
@@ -22093,6 +22132,7 @@ void Window::render() {
         || !s->frame_content_valid
         || s->frame_content.size() != size_t(o->canvas.h) * size_t(o->canvas.stride);
     s->content_render_next = false;
+    profile_content = content_render;
     s->inset_pending = false;
 
     const size_t bytes = size_t(o->canvas.stride);
@@ -22106,9 +22146,11 @@ void Window::render() {
         Ui& ui = o->ui;
         // 始终绘制**完整窗口**：键盘盖住下半屏，但绘制不能缺 —— 平移露出
         // 的区域才有内容。跟随键盘的平滑上移由帧末平移实现。
+        const uint64_t ui_started = s->profile ? profile_now() : 0;
         ui.begin_frame(float(o->canvas.w) / o->scale, float(o->canvas.h) / o->scale, dt, o->scale);
         if (o->frame_cb_ptr) o->frame_cb_ptr();
         ui.end_frame();
+        if (s->profile) profile_ui = profile_now()-ui_started;
         // 帧末软键盘对账（只在内容帧做）：本帧 ime_pos 没触发 = 输入框失焦
         // → 收键盘。快速动画帧不绘制 UI、ime_owner 恒为 false，若在这里
         // 对账会把刚弹出的键盘立刻收掉（弹收打架，实测就是这样）。
@@ -22120,18 +22162,29 @@ void Window::render() {
         s->ime_focus_gained = ui.impl->ime_owner && !s->ime_prev_owner;
         s->ime_prev_owner = ui.impl->ime_owner;
         // 保存未平移的完整内容，供后续键盘动画帧快速复用
-        s->frame_content.resize(size_t(o->canvas.h) * bytes);
-        for (int y = 0; y < o->canvas.h; ++y)
-            std::memcpy(s->frame_content.data() + size_t(y) * bytes,
-                        base + size_t(y) * bytes, bytes);
-        s->frame_content_valid = true;
+        const uint64_t copy_started = s->profile ? profile_now() : 0;
+        // The retained full frame is used only for IME panning. Browsing used
+        // to copy ~25MB at 3000x2120 on every frame even with no text focus.
+        // Invalidating it forces a fresh content frame before any later reuse.
+        if (ui.impl->ime_owner || s->ime_shown || s->ime_inset > 0 || s->ime_inset_target > 0) {
+            s->frame_content.resize(size_t(o->canvas.h) * bytes);
+            for (int y = 0; y < o->canvas.h; ++y)
+                std::memcpy(s->frame_content.data() + size_t(y) * bytes,
+                            base + size_t(y) * bytes, bytes);
+            s->frame_content_valid = true;
+        } else {
+            s->frame_content_valid = false;
+        }
+        if (s->profile) profile_copy = profile_now()-copy_started;
     } else {
         // 快速路径：把上一帧内容拷回锁定缓冲（随后统一做平移）。
         // 必须清掉 need_frame —— 否则收敛后 run() 仍每轮全速跑这条路径空转。
         o->need_frame = false;
+        const uint64_t copy_started = s->profile ? profile_now() : 0;
         for (int y = 0; y < o->canvas.h; ++y)
             std::memcpy(base + size_t(y) * bytes,
                         s->frame_content.data() + size_t(y) * bytes, bytes);
+        if (s->profile) profile_copy = profile_now()-copy_started;
     }
 
     // 呈现平移：聚焦输入框被键盘沿挡住时整幅内容上移露出光标盒；失焦收键盘
@@ -23236,6 +23289,52 @@ inline SystemIconMask load_system_icon(SystemIcon icon, int size) {
             raster_rrect_stroke(cv, Rect(8.5f * u, 8.5f * u, 11 * u, 11 * u), white, 2.0f * u, 1.6f * u);
             line(6.5f, 6.5f, 15.5f, 6.5f, 1.6f);
             line(6.5f, 6.5f, 6.5f, 15.5f, 1.6f);
+            break;
+        case SystemIcon::Folder:    // 文件夹：顶部标签 + 简洁折线外框
+            line(4.5f, 6.5f, 9.6f, 6.5f, 1.8f);
+            line(9.6f, 6.5f, 11.4f, 8.6f, 1.8f);
+            line(11.4f, 8.6f, 19.5f, 8.6f, 1.8f);
+            line(19.5f, 8.6f, 19.5f, 17.8f, 1.8f);
+            line(19.5f, 17.8f, 4.5f, 17.8f, 1.8f);
+            line(4.5f, 17.8f, 4.5f, 6.5f, 1.8f);
+            break;
+        case SystemIcon::Star: {    // 五角星描边（与 Windows 0xE734 / SF Symbols star 视觉一致）
+            float vx[10], vy[10];
+            for (int i = 0; i < 10; ++i) {
+                const float a = -float(M_PI) * 0.5f + float(i) * float(M_PI) / 5.0f;
+                const float r = (i & 1) ? 3.5f : 8.1f;
+                vx[i] = 12.0f + r * std::cos(a);
+                vy[i] = 12.3f + r * std::sin(a);
+            }
+            for (int i = 0; i < 10; ++i) line(vx[i], vy[i], vx[(i + 1) % 10], vy[(i + 1) % 10], 1.7f);
+            break;
+        }
+        case SystemIcon::Chart:     // 柱状榜单：三根递增圆角柱 + 基准线
+            raster_rrect(cv, Rect(5.2f * u, 12.8f * u, 3.0f * u, 5.7f * u), white, 1.0f * u);
+            raster_rrect(cv, Rect(10.5f * u, 8.8f * u, 3.0f * u, 9.7f * u), white, 1.0f * u);
+            raster_rrect(cv, Rect(15.8f * u, 5.5f * u, 3.0f * u, 13.0f * u), white, 1.0f * u);
+            line(4.2f, 18.8f, 19.8f, 18.8f, 1.6f);
+            break;
+        case SystemIcon::Trash:     // 垃圾桶：盖 + 提手 + 桶身 + 竖纹
+            line(5.2f, 7.2f, 18.8f, 7.2f, 1.8f);
+            line(9.5f, 4.8f, 14.5f, 4.8f, 1.8f);
+            line(9.5f, 4.8f, 9.5f, 7.2f, 1.6f);
+            line(14.5f, 4.8f, 14.5f, 7.2f, 1.6f);
+            line(6.8f, 7.2f, 7.6f, 18.6f, 1.7f);
+            line(17.2f, 7.2f, 16.4f, 18.6f, 1.7f);
+            line(7.6f, 18.6f, 16.4f, 18.6f, 1.7f);
+            line(10.4f, 10.4f, 10.7f, 15.8f, 1.5f);
+            line(13.6f, 10.4f, 13.3f, 15.8f, 1.5f);
+            break;
+        case SystemIcon::Warning:   // 警告：三角框 + 感叹号
+            line(12.0f, 4.6f, 4.4f, 18.6f, 1.8f);
+            line(12.0f, 4.6f, 19.6f, 18.6f, 1.8f);
+            line(4.4f, 18.6f, 19.6f, 18.6f, 1.8f);
+            line(12.0f, 9.6f, 12.0f, 13.8f, 1.8f);
+            dot(12.0f, 16.3f, 1.1f);
+            break;
+        case SystemIcon::Loader:
+            raster_arc(cv, 12 * u, 12 * u, 7.4f * u, 2.0f * u, white, -float(M_PI) * 0.5f, float(M_PI) * 1.5f, 0.0f);
             break;
         default: return mask;
     }
