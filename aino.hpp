@@ -3783,6 +3783,13 @@ extern char** environ;
 #include <fstream>
 #include <atomic>
 #include <mutex>
+#if !defined(AINO_DISABLE_SIMD) && (defined(__aarch64__) || defined(_M_ARM64))
+#  include <arm_neon.h>
+#  define AINO_CPU_NEON 1
+#elif !defined(AINO_DISABLE_SIMD) && (defined(_M_X64) || defined(__SSE2__))
+#  include <emmintrin.h>
+#  define AINO_CPU_SSE2 1
+#endif
 #if !defined(AINO_PLATFORM_WINDOWS)
 #  include <poll.h>
 #  include <fcntl.h>
@@ -4293,6 +4300,20 @@ inline uint32_t pack_opaque(const Color& c) {
     return v;
 }
 
+#if defined(AINO_CPU_NEON)
+inline float32x4_t neon_channels(uint32_t pixel) {
+    const uint8x8_t bytes = vreinterpret_u8_u32(vdup_n_u32(pixel));
+    return vcvtq_f32_u32(vmovl_u16(vget_low_u16(vmovl_u8(bytes))));
+}
+inline uint32_t neon_pack(float32x4_t value, bool swap_rb) {
+    const uint16x4_t words = vmovn_u32(vcvtq_u32_f32(vaddq_f32(value,vdupq_n_f32(.5f))));
+    const uint8x8_t bytes = vmovn_u16(vcombine_u16(words,words));
+    uint32_t pixel = vget_lane_u32(vreinterpret_u32_u8(bytes),0) | 0xff000000u;
+    if (swap_rb) pixel = (pixel&0xff00ff00u) | ((pixel&0xffu)<<16) | ((pixel>>16)&0xffu);
+    return pixel;
+}
+#endif
+
 /**
  * @brief 借用物理像素缓冲和平台绘制句柄的底层画布。
  * @note 仅在 AINO_IMPLEMENTATION 单元可见，并以 aino::Canvas 导出；不拥有 px 或平台资源。调用方保证缓冲生命周期、尺寸、stride 和平台通道布局正确；随所属窗口在 UI 线程使用。
@@ -4432,11 +4453,124 @@ struct Canvas {
         const int inv = 256 - sa;
         const int sr = int(c.r) * sa, sg = int(c.g) * sa, sb = int(c.b) * sa;
         uint8_t* p = px + size_t(y) * size_t(stride) + size_t(x0) * 4u;
-        for (int i = x1 - x0; i > 0; --i, p += 4) {
+        int remaining = x1 - x0;
+#if defined(AINO_CPU_NEON)
+        // ARM64 counterpart of the SSE2 constant-alpha row kernel.
+        for (; remaining >= 16; remaining -= 16, p += 64) {
+            uint8x16x4_t rgba = vld4q_u8(p);
+            const int channels[] = {CH_R,CH_G,CH_B};
+            const int colors[] = {sr,sg,sb};
+            for (int c = 0; c < 3; ++c) {
+                const uint8x16_t old = rgba.val[channels[c]];
+                const uint16x8_t low = vaddq_u16(vmulq_n_u16(vmovl_u8(vget_low_u8(old)),uint16_t(inv)),vdupq_n_u16(uint16_t(colors[c]+128)));
+                const uint16x8_t high = vaddq_u16(vmulq_n_u16(vmovl_u8(vget_high_u8(old)),uint16_t(inv)),vdupq_n_u16(uint16_t(colors[c]+128)));
+                rgba.val[channels[c]] = vcombine_u8(vshrn_n_u16(low,8),vshrn_n_u16(high,8));
+            }
+            rgba.val[CH_A] = vdupq_n_u8(255);
+            vst4q_u8(p,rgba);
+        }
+#endif
+#if defined(AINO_CPU_SSE2)
+        // 四像素一组；16 位乘加与下方标量公式逐位一致，避免降低渐变精度。
+        uint16_t bias[8];
+        for (int i = 0; i < 8; i += 4) {
+            bias[i + CH_R] = uint16_t(sr + 128);
+            bias[i + CH_G] = uint16_t(sg + 128);
+            bias[i + CH_B] = uint16_t(sb + 128);
+            bias[i + CH_A] = 128;
+        }
+        const __m128i zero = _mm_setzero_si128();
+        const __m128i factor = _mm_set1_epi16(short(inv));
+        const __m128i add = _mm_loadu_si128(reinterpret_cast<const __m128i*>(bias));
+        const __m128i alpha = _mm_set1_epi32(int(0xff000000u));
+        for (; remaining >= 4; remaining -= 4, p += 16) {
+            const __m128i src = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p));
+            const __m128i lo = _mm_srli_epi16(_mm_add_epi16(
+                _mm_mullo_epi16(_mm_unpacklo_epi8(src, zero), factor), add), 8);
+            const __m128i hi = _mm_srli_epi16(_mm_add_epi16(
+                _mm_mullo_epi16(_mm_unpackhi_epi8(src, zero), factor), add), 8);
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(p),
+                _mm_or_si128(_mm_packus_epi16(lo, hi), alpha));
+        }
+#endif
+        for (int i = remaining; i > 0; --i, p += 4) {
             p[CH_R] = uint8_t((sr + p[CH_R] * inv + 128) >> 8);
             p[CH_G] = uint8_t((sg + p[CH_G] * inv + 128) >> 8);
             p[CH_B] = uint8_t((sb + p[CH_B] * inv + 128) >> 8);
             p[CH_A] = 255;
+        }
+    }
+
+    // Source is RGBA8; the caller has already clipped the row.
+    inline void blend_rgba_row(int y, int x0, int x1, const uint8_t* source) {
+        uint8_t* dst = px + size_t(y) * size_t(stride) + size_t(x0) * 4u;
+        int count = x1 - x0;
+#if defined(AINO_CPU_NEON)
+        for (; count >= 4; count -= 4, source += 16, dst += 16) {
+            const uint8x16_t src = vld1q_u8(source);
+            const uint32x4_t alphas = vshrq_n_u32(vreinterpretq_u32_u8(src),24);
+            if (vmaxvq_u32(alphas) == 0) continue;
+            if (vminvq_u32(alphas) == 255 && CH_R == 0) { vst1q_u8(dst,src); continue; }
+            for (int i = 0; i < 4; ++i) {
+                const auto* s = source+i*4; auto* d = dst+i*4;
+                if (!s[3]) continue;
+                uint32_t packed, old;
+                std::memcpy(&packed,s,4); std::memcpy(&old,d,4);
+                const float alpha = float(s[3])*(1.f/255.f);
+                float32x4_t color = neon_channels(packed);
+                if (CH_R == 2) color = vsetq_lane_f32(float(s[2]),vsetq_lane_f32(float(s[0]),color,2),0);
+                const float32x4_t value = vaddq_f32(vmulq_n_f32(color,alpha),vmulq_n_f32(neon_channels(old),1.f-alpha));
+                const uint32_t result = neon_pack(value,false);
+                std::memcpy(d,&result,4);
+            }
+        }
+#endif
+#if defined(AINO_CPU_SSE2)
+        const __m128i zero = _mm_setzero_si128();
+        const __m128i mask = _mm_set1_epi32(int(0xff000000u));
+        for (; count >= 4; count -= 4, source += 16, dst += 16) {
+            __m128i src = _mm_loadu_si128(reinterpret_cast<const __m128i*>(source));
+            const __m128i old = _mm_loadu_si128(reinterpret_cast<const __m128i*>(dst));
+            const __m128i transparent = _mm_cmpeq_epi32(_mm_and_si128(src, mask), zero);
+            if (_mm_movemask_epi8(transparent) == 0xffff) continue;
+            const bool opaque = _mm_movemask_epi8(_mm_cmpeq_epi32(_mm_and_si128(src, mask), mask)) == 0xffff;
+            if (CH_R == 2) {
+                src = _mm_or_si128(_mm_and_si128(src, _mm_set1_epi32(int(0xff00ff00u))),
+                    _mm_or_si128(_mm_slli_epi32(_mm_and_si128(src, _mm_set1_epi32(0xff)), 16),
+                                 _mm_and_si128(_mm_srli_epi32(src, 16), _mm_set1_epi32(0xff))));
+            }
+            if (opaque) {
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(dst), src);
+                continue;
+            }
+            auto blend4 = [](__m128i s, __m128i d) {
+                const __m128 color = _mm_cvtepi32_ps(s);
+                const __m128 alpha = _mm_mul_ps(_mm_shuffle_ps(color, color, _MM_SHUFFLE(3, 3, 3, 3)),
+                                               _mm_set1_ps(1.f / 255.f));
+                const __m128 inverse = _mm_sub_ps(_mm_set1_ps(1.f), alpha);
+                return _mm_cvttps_epi32(_mm_add_ps(_mm_add_ps(_mm_mul_ps(color, alpha),
+                    _mm_mul_ps(_mm_cvtepi32_ps(d), inverse)), _mm_set1_ps(.5f)));
+            };
+            const __m128i sl = _mm_unpacklo_epi8(src, zero), sh = _mm_unpackhi_epi8(src, zero);
+            const __m128i dl = _mm_unpacklo_epi8(old, zero), dh = _mm_unpackhi_epi8(old, zero);
+            const __m128i lo = _mm_packs_epi32(
+                blend4(_mm_unpacklo_epi16(sl, zero), _mm_unpacklo_epi16(dl, zero)),
+                blend4(_mm_unpackhi_epi16(sl, zero), _mm_unpackhi_epi16(dl, zero)));
+            const __m128i hi = _mm_packs_epi32(
+                blend4(_mm_unpacklo_epi16(sh, zero), _mm_unpacklo_epi16(dh, zero)),
+                blend4(_mm_unpackhi_epi16(sh, zero), _mm_unpackhi_epi16(dh, zero)));
+            const __m128i result = _mm_or_si128(_mm_packus_epi16(lo, hi), mask);
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(dst),
+                _mm_or_si128(_mm_and_si128(transparent, old), _mm_andnot_si128(transparent, result)));
+        }
+#endif
+        for (; count > 0; --count, source += 4, dst += 4) {
+            if (source[3] == 0) continue;
+            const float a = float(source[3]) * (1.f / 255.f), inv = 1.f - a;
+            dst[CH_R] = uint8_t(source[0] * a + dst[CH_R] * inv + .5f);
+            dst[CH_G] = uint8_t(source[1] * a + dst[CH_G] * inv + .5f);
+            dst[CH_B] = uint8_t(source[2] * a + dst[CH_B] * inv + .5f);
+            dst[CH_A] = 255;
         }
     }
 
@@ -5569,6 +5703,8 @@ inline void blur_backdrop(Canvas& cv, const Rect& p, float rad, float blur) {
     const int step = 256 / S;                   // 输出 1px 在缩小图上的步进
     const int channels[3] = {CH_R, CH_G, CH_B};
     const float frad = rad;
+    thread_local std::vector<uint16_t> vertical_mix;
+    vertical_mix.resize(size_t(bw)*3u);
     for (int y = ry0; y < ry1; ++y) {
         if (cv.clipped && (y < cv.clip_y0 || y >= cv.clip_y1)) continue;
         uint8_t* row = cv.px + size_t(y) * size_t(cv.stride);
@@ -5580,6 +5716,11 @@ inline void blur_backdrop(Canvas& cv, const Rect& p, float rad, float blur) {
         const int y0 = fy0, y1 = clampi(fy0 + 1, 0, bh - 1);
         const uint8_t* row0 = &blur_a[size_t(y0) * size_t(bw) * 3u];
         const uint8_t* row1 = &blur_a[size_t(y1) * size_t(bw) * 3u];
+        // Factor the vertical interpolation once per low-resolution sample,
+        // rather than four full RGB taps for every output pixel. No rounding
+        // until the final >>16: identical to the original bilinear expression.
+        for (size_t i = 0; i < vertical_mix.size(); ++i)
+            vertical_mix[i] = uint16_t(int(row0[i])*(256-wy)+int(row1[i])*wy);
         const float yc = float(y) + 0.5f;
         const bool y_flat = (yc >= p.y + frad) && (yc < p.bottom() - frad);
         // 行内也要分两段：中间是一条**不带遮罩**的快路径（cov 恒 1），只有左右
@@ -5594,16 +5735,10 @@ inline void blur_backdrop(Canvas& cv, const Rect& p, float rad, float blur) {
             if (fx0 > bw - 2) { fx0 = bw - 2; wx = 256; }
             const int x0 = fx0, x1 = clampi(fx0 + 1, 0, bw - 1);
             const int iw = 256 - wx;
-            const uint8_t* s00 = row0 + size_t(x0) * 3u;
-            const uint8_t* s10 = row0 + size_t(x1) * 3u;
-            const uint8_t* s01 = row1 + size_t(x0) * 3u;
-            const uint8_t* s11 = row1 + size_t(x1) * 3u;
             uint8_t* q = row + size_t(x) * 4u;
-            const int ih = 256 - wy;
             for (int ch = 0; ch < 3; ++ch) {
-                const int top = int(s00[ch]) * iw + int(s10[ch]) * wx;
-                const int bot = int(s01[ch]) * iw + int(s11[ch]) * wx;
-                const int v = (top * ih + bot * wy) >> 16;
+                const int v = (int(vertical_mix[size_t(x0)*3u+ch])*iw
+                    +int(vertical_mix[size_t(x1)*3u+ch])*wx)>>16;
                 const int channel = channels[ch];
                 q[channel] = (cov >= 0.999f)
                             ? uint8_t(v)
@@ -8060,36 +8195,296 @@ void Ui::draw_image(const Image& image, const Rect& box) {
     float lx_row = (m.d * sx_px - m.c * sy_px) * inv_det;
     float ly_row = (m.a * sy_px - m.b * sx_px) * inv_det;
 
-    // 1:1 整数对齐时双线性权重恒为 (1,0,0,0)，采样结果等于直接拷贝：
-    // 这时跳过滤波，逐像素只做一次 alpha 混合。预缩放过的图片（图表、
-    // 头像、已经按 DPI 备好尺寸的缩略图）正好落在这一档。
+    // 预缩放图片的横向采样为 1:1 时，整行共用纵向权重。
+    // 整数平移直接贴图；平滑滚动的亚像素平移仍保留双线性和预乘 alpha。
     {
         const float fx_at = (lx_row - box.x) * u_scale * w_img - .5f;
         const float fy_at = (ly_row - box.y) * v_scale * h_img - .5f;
         const float step_x = lx_dx * u_scale * w_img;
         const float step_y = ly_dy * v_scale * h_img;
-        // Copy only an axis-aligned, pixel-exact mapping. Small per-pixel errors
-        // accumulate across large images; a small rotation must retain its cross terms.
         if (m.b == 0.0f && m.c == 0.0f &&
-            std::fabs(step_x - 1.0f) * float(image.width) < 1e-5f &&
-            std::fabs(step_y - 1.0f) * float(image.height) < 1e-5f &&
-            std::fabs(fx_at - std::round(fx_at)) < 1e-5f &&
-            std::fabs(fy_at - std::round(fy_at)) < 1e-5f) {
-            const int sx_base = int(std::lround(fx_at)), sy_base = int(std::lround(fy_at));
+            std::fabs(step_x - 1.0f) * w_img < 1e-5f &&
+            std::fabs(step_y - 1.0f) * h_img < 1e-5f &&
+            std::fabs(fx_at - std::round(fx_at)) < 1e-5f) {
+            const int sx_base = int(std::lround(fx_at));
+            const int begin = std::max(x0, x0 - sx_base);
+            const int end = std::min(x1, x0 + image.width - sx_base);
+            if (end <= begin) return;
+
+            const bool aligned_y = std::fabs(fy_at - std::round(fy_at)) < 1e-5f;
             for (int y = y0; y < y1; ++y) {
-                const int sy = sy_base + (y - y0);
-                if (sy < 0 || sy > last_y) continue;
-                const uint8_t* row = image.pixels.data() + size_t(sy) * stride_px;
-                for (int x = x0; x < x1; ++x) {
-                    const int sx = sx_base + (x - x0);
-                    if (sx < 0 || sx > last_x) continue;
-                    const uint8_t* p = row + size_t(sx) * 4u;
-                    if (p[3] == 0) continue;
-                    cv.blend(x, y, Color(p[0], p[1], p[2], p[3]), 1.f);
+                const float sample_y = fy_at + float(y - y0);
+                if (sample_y < -.5f || sample_y >= h_img - .5f) continue;
+                const float fy = std::max(0.0f, std::min(float(last_y), sample_y));
+                const int sy = aligned_y ? int(std::lround(fy)) : int(fy);
+                const int sy1 = std::min(sy + 1, last_y);
+                const float wy = aligned_y ? 0.0f : fy - float(sy);
+                const float iy = 1.0f - wy;
+                const size_t offset = size_t(sx_base + begin - x0) * 4u;
+                const uint8_t* p = image.pixels.data() + size_t(sy) * stride_px + offset;
+                const uint8_t* q = image.pixels.data() + size_t(sy1) * stride_px + offset;
+                uint8_t* dst = cv.px + size_t(y) * size_t(cv.stride) + size_t(begin) * 4u;
+                for (int x = begin; x < end; ++x, p += 4, q += 4, dst += 4) {
+#if defined(AINO_CPU_NEON)
+                    if (x+4 <= end) {
+                        const uint8x16_t a = vld1q_u8(p), b = vld1q_u8(q);
+                        const uint8x16_t opacity = wy == 0.f ? a : vandq_u8(a,b);
+                        if (vminvq_u32(vshrq_n_u32(vreinterpretq_u32_u8(opacity),24)) == 255) {
+                            if (wy == 0.f && detail::CH_R == 0) vst1q_u8(dst,a);
+                            else {
+                                // Interpolate four pixels together. Eight-bit
+                                // weights differ from float by at most one channel
+                                // value; alpha/transparent edges keep the exact path.
+                                const uint16_t weight = uint16_t(wy*256.f+.5f), inverse = 256-weight;
+                                const uint16x8_t round = vdupq_n_u16(128);
+                                const uint16x8_t lo = vaddq_u16(vaddq_u16(
+                                    vmulq_n_u16(vmovl_u8(vget_low_u8(a)),inverse),
+                                    vmulq_n_u16(vmovl_u8(vget_low_u8(b)),weight)),round);
+                                const uint16x8_t hi = vaddq_u16(vaddq_u16(
+                                    vmulq_n_u16(vmovl_u8(vget_high_u8(a)),inverse),
+                                    vmulq_n_u16(vmovl_u8(vget_high_u8(b)),weight)),round);
+                                const uint8x16_t rgba = vcombine_u8(vshrn_n_u16(lo,8),vshrn_n_u16(hi,8));
+                                if (detail::CH_R == 0) vst1q_u8(dst,rgba);
+                                else {
+                                    uint32_t packed[4]; vst1q_u32(packed,vreinterpretq_u32_u8(rgba));
+                                    for (int i = 0; i < 4; ++i) {
+                                        const uint32_t value = packed[i];
+                                        const uint32_t swapped = (value&0xff00ff00u)|((value&0xffu)<<16)|((value>>16)&0xffu);
+                                        std::memcpy(dst+i*4,&swapped,4);
+                                    }
+                                }
+                            }
+                            x += 3; p += 12; q += 12; dst += 12; continue;
+                        }
+                        if (wy == 0.f) {
+                            cv.blend_rgba_row(y,x,x+4,p);
+                            x += 3; p += 12; q += 12; dst += 12; continue;
+                        }
+                    }
+#endif
+#if defined(AINO_CPU_SSE2)
+                    if (x + 4 <= end) {
+                        const __m128i a = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p));
+                        const __m128i b = _mm_loadu_si128(reinterpret_cast<const __m128i*>(q));
+                        const __m128i mask = _mm_set1_epi32(int(0xff000000u));
+                        const __m128i opacity = wy == 0.0f ? a : _mm_and_si128(a, b);
+                        if (_mm_movemask_epi8(_mm_cmpeq_epi32(_mm_and_si128(opacity, mask), mask)) == 0xffff) {
+                            __m128i rgba = a;
+                            if (wy != 0.0f) {
+                                const __m128i zero = _mm_setzero_si128();
+                                const __m128 wi = _mm_set1_ps(iy), wf = _mm_set1_ps(wy);
+                                const __m128 half = _mm_set1_ps(.5f);
+                                auto mix4 = [&](__m128i v0, __m128i v1) {
+                                    return _mm_cvttps_epi32(_mm_add_ps(_mm_add_ps(
+                                        _mm_mul_ps(_mm_cvtepi32_ps(v0), wi),
+                                        _mm_mul_ps(_mm_cvtepi32_ps(v1), wf)), half));
+                                };
+                                const __m128i al = _mm_unpacklo_epi8(a, zero), ah = _mm_unpackhi_epi8(a, zero);
+                                const __m128i bl = _mm_unpacklo_epi8(b, zero), bh = _mm_unpackhi_epi8(b, zero);
+                                const __m128i lo = _mm_packs_epi32(
+                                    mix4(_mm_unpacklo_epi16(al, zero), _mm_unpacklo_epi16(bl, zero)),
+                                    mix4(_mm_unpackhi_epi16(al, zero), _mm_unpackhi_epi16(bl, zero)));
+                                const __m128i hi = _mm_packs_epi32(
+                                    mix4(_mm_unpacklo_epi16(ah, zero), _mm_unpacklo_epi16(bh, zero)),
+                                    mix4(_mm_unpackhi_epi16(ah, zero), _mm_unpackhi_epi16(bh, zero)));
+                                rgba = _mm_packus_epi16(lo, hi);
+                            }
+                            if (detail::CH_R == 2) {
+                                rgba = _mm_or_si128(_mm_and_si128(rgba, _mm_set1_epi32(int(0xff00ff00u))),
+                                    _mm_or_si128(_mm_slli_epi32(_mm_and_si128(rgba, _mm_set1_epi32(0xff)), 16),
+                                                 _mm_and_si128(_mm_srli_epi32(rgba, 16), _mm_set1_epi32(0xff))));
+                            }
+                            _mm_storeu_si128(reinterpret_cast<__m128i*>(dst), rgba);
+                            x += 3;
+                            p += 12;
+                            q += 12;
+                            dst += 12;
+                            continue;
+                        }
+                        if (wy == 0.0f) {
+                            // 非预乘 RGBA 与 Canvas 的通道顺序在寄存器内转换。
+                            // 保留浮点混合的运算顺序和舍入，透明像素仍保留原目标值。
+                            const __m128i zero = _mm_setzero_si128();
+                            const __m128i old = _mm_loadu_si128(reinterpret_cast<const __m128i*>(dst));
+                            const __m128i sl = _mm_unpacklo_epi8(a, zero), sh = _mm_unpackhi_epi8(a, zero);
+                            const __m128i dl = _mm_unpacklo_epi8(old, zero), dh = _mm_unpackhi_epi8(old, zero);
+                            auto blend4 = [](__m128i src, __m128i dest) {
+                                __m128 s = _mm_cvtepi32_ps(src);
+                                const __m128 alpha = _mm_mul_ps(_mm_shuffle_ps(s, s, _MM_SHUFFLE(3, 3, 3, 3)),
+                                    _mm_set1_ps(1.f / 255.f));
+                                if (detail::CH_R == 2) s = _mm_shuffle_ps(s, s, _MM_SHUFFLE(3, 0, 1, 2));
+                                const __m128 inverse = _mm_sub_ps(_mm_set1_ps(1.f), alpha);
+                                return _mm_cvttps_epi32(_mm_add_ps(_mm_add_ps(_mm_mul_ps(s, alpha),
+                                    _mm_mul_ps(_mm_cvtepi32_ps(dest), inverse)), _mm_set1_ps(.5f)));
+                            };
+                            const __m128i lo = _mm_packs_epi32(
+                                blend4(_mm_unpacklo_epi16(sl, zero), _mm_unpacklo_epi16(dl, zero)),
+                                blend4(_mm_unpackhi_epi16(sl, zero), _mm_unpackhi_epi16(dl, zero)));
+                            const __m128i hi = _mm_packs_epi32(
+                                blend4(_mm_unpacklo_epi16(sh, zero), _mm_unpacklo_epi16(dh, zero)),
+                                blend4(_mm_unpackhi_epi16(sh, zero), _mm_unpackhi_epi16(dh, zero)));
+                            const __m128i result = _mm_or_si128(_mm_packus_epi16(lo, hi), mask);
+                            const __m128i transparent = _mm_cmpeq_epi32(_mm_and_si128(a, mask), zero);
+                            _mm_storeu_si128(reinterpret_cast<__m128i*>(dst),
+                                _mm_or_si128(_mm_and_si128(transparent, old), _mm_andnot_si128(transparent, result)));
+                            x += 3;
+                            p += 12;
+                            q += 12;
+                            dst += 12;
+                            continue;
+                        }
+                    }
+#endif
+                    if (wy == 0.0f) {
+                        if (p[3] == 255) {
+                            dst[detail::CH_R] = p[0];
+                            dst[detail::CH_G] = p[1];
+                            dst[detail::CH_B] = p[2];
+                            dst[detail::CH_A] = 255;
+                        } else if (p[3] != 0) {
+                            cv.blend(x, y, Color(p[0], p[1], p[2], p[3]), 1.f);
+                        }
+                    } else if (p[3] == 255 && q[3] == 255) {
+                        dst[detail::CH_R] = uint8_t(p[0] * iy + q[0] * wy + .5f);
+                        dst[detail::CH_G] = uint8_t(p[1] * iy + q[1] * wy + .5f);
+                        dst[detail::CH_B] = uint8_t(p[2] * iy + q[2] * wy + .5f);
+                        dst[detail::CH_A] = 255;
+                    } else {
+                        const float a0 = iy * p[3], a1 = wy * q[3];
+                        const float alpha = a0 + a1;
+                        if (alpha > 0.0f) {
+                            cv.blend(x, y, Color(
+                                uint8_t((a0 * p[0] + a1 * q[0]) / alpha + .5f),
+                                uint8_t((a0 * p[1] + a1 * q[1]) / alpha + .5f),
+                                uint8_t((a0 * p[2] + a1 * q[2]) / alpha + .5f),
+                                uint8_t(std::min(alpha + .5f, 255.0f))), 1.f);
+                        }
+                    }
                 }
             }
             return;
         }
+    }
+
+    // 页面缩放与共享海报飞行都没有旋转：横向采样表只算一次，所有行复用。
+    // 保留四邻域双线性过滤；透明边缘仍按预乘 alpha 插值后合成。
+    if (m.b == 0.0f && m.c == 0.0f && m.a > 0.0f && m.d > 0.0f) {
+
+        struct ImageColumn {
+            size_t offset0 = 0, offset1 = 0;
+            float weight = 0;
+            bool inside = false;
+        };
+        thread_local std::vector<ImageColumn> columns;
+        columns.resize(size_t(std::max(0, x1 - x0)));
+        for (int x = x0; x < x1; ++x) {
+            auto& column = columns[size_t(x - x0)];
+            const float px = (float(x) + .5f) * inv_scale - m.e;
+            const float u = (px / m.a - box.x) * u_scale;
+            column.inside = u >= 0.f && u < 1.f;
+            if (!column.inside) continue;
+            const float fx = std::max(0.f, std::min(w_img - 1.f, u * w_img - .5f));
+            const int sx = int(fx);
+            column.offset0 = size_t(sx) * 4u;
+            column.offset1 = size_t(std::min(sx + 1, last_x)) * 4u;
+            column.weight = fx - float(sx);
+        }
+        // 单行纹理沿纵向拉伸时，采样结果每行相同：先采样一次，再批量合成。
+        // 巨幕暗角使用这条路径；内存不随面板高度增长，缩放期间也不重复采样。
+        if (image.height == 1) {
+            thread_local std::vector<uint8_t> sampled;
+            sampled.assign(columns.size() * 4u, 0);
+            for (size_t x = 0; x < columns.size(); ++x) {
+                const auto& column = columns[x];
+                if (!column.inside) continue;
+                const uint8_t* a = image.pixels.data() + column.offset0;
+                const uint8_t* b = image.pixels.data() + column.offset1;
+                const float w1 = column.weight, w0 = 1.f - w1;
+                const float a0 = w0 * a[3], a1 = w1 * b[3], alpha = a0 + a1;
+                uint8_t* p = sampled.data() + x * 4u;
+                if (alpha <= 0.f) continue;
+                for (int c = 0; c < 3; ++c) {
+                    p[c] = uint8_t((a0 * a[c] + a1 * b[c]) / alpha + .5f);
+                }
+                p[3] = uint8_t(std::min(alpha + .5f, 255.f));
+            }
+            for (int y = y0; y < y1; ++y) {
+                const float py = (float(y) + .5f) * inv_scale - m.f;
+                const float v = (py / m.d - box.y) * v_scale;
+                if (v >= 0.f && v < 1.f) cv.blend_rgba_row(y, x0, x1, sampled.data());
+            }
+            return;
+        }
+        for (int y = y0; y < y1; ++y) {
+            const float py = (float(y) + .5f) * inv_scale - m.f;
+            const float v = (py / m.d - box.y) * v_scale;
+            if (v < 0.f || v >= 1.f) continue;
+            const float fy = std::max(0.f, std::min(h_img - 1.f, v * h_img - .5f));
+            const int sy = int(fy);
+            const float dy = fy - float(sy), iy = 1.f - dy;
+            const uint8_t* row0 = image.pixels.data() + size_t(sy) * stride_px;
+            const uint8_t* row1 = image.pixels.data() + size_t(std::min(sy + 1, last_y)) * stride_px;
+            uint8_t* dst = cv.px + size_t(y) * size_t(cv.stride) + size_t(x0) * 4u;
+            for (int x = x0; x < x1; ++x, dst += 4) {
+                const auto& column = columns[size_t(x - x0)];
+                if (!column.inside) continue;
+                const float dx = column.weight, ix = 1.f - dx;
+                const float weights[] = {ix * iy, dx * iy, ix * dy, dx * dy};
+                const uint8_t* taps[] = {row0 + column.offset0, row0 + column.offset1,
+                                         row1 + column.offset0, row1 + column.offset1};
+                if (taps[0][3] == 255 && taps[1][3] == 255 && taps[2][3] == 255 && taps[3][3] == 255) {
+#if defined(AINO_CPU_SSE2)
+                    const __m128i zero = _mm_setzero_si128();
+                    auto channels = [zero](const uint8_t* p) {
+                        uint32_t packed;
+                        std::memcpy(&packed, p, sizeof(packed));
+                        return _mm_cvtepi32_ps(_mm_unpacklo_epi16(
+                            _mm_unpacklo_epi8(_mm_cvtsi32_si128(int(packed)), zero), zero));
+                    };
+                    __m128 value = _mm_mul_ps(channels(taps[0]), _mm_set1_ps(weights[0]));
+                    value = _mm_add_ps(value, _mm_mul_ps(channels(taps[1]), _mm_set1_ps(weights[1])));
+                    value = _mm_add_ps(value, _mm_mul_ps(channels(taps[2]), _mm_set1_ps(weights[2])));
+                    value = _mm_add_ps(value, _mm_mul_ps(channels(taps[3]), _mm_set1_ps(weights[3])));
+                    if (detail::CH_R == 2) value = _mm_shuffle_ps(value, value, _MM_SHUFFLE(3, 0, 1, 2));
+                    const __m128i integers = _mm_cvttps_epi32(_mm_add_ps(value, _mm_set1_ps(.5f)));
+                    const __m128i words = _mm_packs_epi32(integers, zero);
+                    const uint32_t packed = uint32_t(_mm_cvtsi128_si32(_mm_packus_epi16(words, zero))) | 0xff000000u;
+                    std::memcpy(dst, &packed, sizeof(packed));
+#elif defined(AINO_CPU_NEON)
+                    uint32_t p0,p1,p2,p3;
+                    std::memcpy(&p0,taps[0],4); std::memcpy(&p1,taps[1],4);
+                    std::memcpy(&p2,taps[2],4); std::memcpy(&p3,taps[3],4);
+                    float32x4_t value = vmulq_n_f32(detail::neon_channels(p0),weights[0]);
+                    value = vaddq_f32(value,vmulq_n_f32(detail::neon_channels(p1),weights[1]));
+                    value = vaddq_f32(value,vmulq_n_f32(detail::neon_channels(p2),weights[2]));
+                    value = vaddq_f32(value,vmulq_n_f32(detail::neon_channels(p3),weights[3]));
+                    const uint32_t packed = detail::neon_pack(value,detail::CH_R == 2);
+                    std::memcpy(dst,&packed,4);
+#else
+                    const int channels[] = {detail::CH_R, detail::CH_G, detail::CH_B};
+                    for (int c = 0; c < 3; ++c) {
+                        dst[channels[c]] = uint8_t(taps[0][c] * weights[0] + taps[1][c] * weights[1]
+                            + taps[2][c] * weights[2] + taps[3][c] * weights[3] + .5f);
+                    }
+                    dst[detail::CH_A] = 255;
+#endif
+                } else {
+                    float alpha = 0, red = 0, green = 0, blue = 0;
+                    for (int i = 0; i < 4; ++i) {
+                        const float a = weights[i] * taps[i][3];
+                        alpha += a;
+                        red += a * taps[i][0];
+                        green += a * taps[i][1];
+                        blue += a * taps[i][2];
+                    }
+                    if (alpha > 0.f) {
+                        cv.blend(x, y, Color(uint8_t(red / alpha + .5f), uint8_t(green / alpha + .5f),
+                            uint8_t(blue / alpha + .5f), uint8_t(std::min(alpha + .5f, 255.f))), 1.f);
+                    }
+                }
+            }
+        }
+        return;
     }
 
     for (int y = y0; y < y1; ++y) {

@@ -61,3 +61,8 @@ if(TARGET aino_gallery)
     set_tests_properties(gallery_bench PROPERTIES LABELS native RUN_SERIAL TRUE TIMEOUT 45
         WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/test-output/gallery_bench")
 endif()
+
+# Compare SIMD and scalar image paths with the independent sampling oracle.
+aino_add_test(image_sampling tools/probe/image_sampling_probe.cpp)
+aino_add_test(image_sampling_scalar tools/probe/image_sampling_probe.cpp)
+target_compile_definitions(aino_test_image_sampling_scalar PRIVATE AINO_DISABLE_SIMD)
