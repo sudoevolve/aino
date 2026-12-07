@@ -3998,6 +3998,7 @@ inline std::string utf8_from_codepoints(const std::vector<uint32_t>& cps, size_t
 // 更新光标/选区，因此同帧 commit/delete/commit 不会被布尔按键合并或重排。
 inline bool apply_ime_edits(std::string& text, int& caret, int& anchor,
                             const std::vector<Input::TextEdit>& edits, bool multiline) {
+    if (edits.empty()) return false;
     const std::string original = text;
     for (const auto& edit : edits) {
         auto cps = utf8_codepoints(text);
@@ -9394,6 +9395,14 @@ inline void word_span(const std::vector<uint32_t>& cps, int at, int* a, int* b) 
 
 enum : uint64_t { EDIT_TYPE = 1, EDIT_DELETE = 2, EDIT_OTHER = 3 };
 
+inline uint64_t ime_edit_history_kind(const std::vector<Input::TextEdit>& edits) {
+    if (edits.empty()) return EDIT_OTHER;
+    const auto kind = edits.front().kind;
+    for (const auto& edit : edits)
+        if (edit.kind != kind) return EDIT_OTHER;
+    return kind == Input::TextEdit::Commit ? EDIT_TYPE : EDIT_DELETE;
+}
+
 // 压一份"改动前"的快照。连续同类输入（0.7s 内）合并成一步 —— 否则打 20 个字
 // 要按 20 次 Ctrl+Z 才能退掉一句话，这是编辑器最让人烦的细节之一。
 inline size_t edit_history_bytes(const Ui::Impl::EditStack& st) {
@@ -10146,6 +10155,7 @@ bool Ui::input(std::string* value, const Rect& box, const Style& st) {
         uint64_t edit_kind = detail::EDIT_OTHER;
         if (!undone && !kin.ctrl() && impl->text_veto <= 0.0f &&
             detail::apply_ime_edits(*value, impl->caret, impl->sel_anchor, kin.text_edits, false)) {
+            edit_kind = detail::ime_edit_history_kind(kin.text_edits);
             changed = true;
             impl->caret_blink = 0.0f;
             n_cp = utf8_count(*value);
@@ -11394,6 +11404,7 @@ bool Ui::textarea(std::string* value, const Rect& box, const Style& st) {
         uint64_t edit_kind = detail::EDIT_OTHER;
         if (!undone && !kin.ctrl() && impl->text_veto <= 0.0f &&
             detail::apply_ime_edits(*value, impl->caret, impl->sel_anchor, kin.text_edits, true)) {
+            edit_kind = detail::ime_edit_history_kind(kin.text_edits);
             changed = true;
             impl->caret_blink = 0.0f;
             n_cp = utf8_count(*value);

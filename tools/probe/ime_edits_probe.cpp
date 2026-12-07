@@ -15,6 +15,31 @@ static Edit erase(int before, int after, bool code_points = false) {
 }
 int main() {
     std::string text = "ab"; int caret = 2, anchor = -1;
+    check(!aino::detail::apply_ime_edits(text, caret, anchor, {}, false) &&
+          text == "ab" && caret == 2 && anchor == -1, "empty queue leaves model unchanged");
+    check(aino::detail::ime_edit_history_kind({commit("a"), commit("b")}) == aino::detail::EDIT_TYPE,
+          "consecutive IME commits retain typing undo grouping");
+    check(aino::detail::ime_edit_history_kind({erase(1, 0), erase(0, 1)}) == aino::detail::EDIT_DELETE,
+          "consecutive surrounding deletions retain deletion undo grouping");
+    check(aino::detail::ime_edit_history_kind({commit("a"), erase(1, 0)}) == aino::detail::EDIT_OTHER,
+          "mixed IME transaction is an independent undo step");
+    {
+        aino::Ui ui;
+        std::string model;
+        int cursor = 0, selection = -1;
+        for (const auto& next : {commit("a"), commit("b")}) {
+            const std::string before = model;
+            const int previous_cursor = cursor;
+            const std::vector<Edit> edits{next};
+            aino::detail::apply_ime_edits(model, cursor, selection, edits, false);
+            aino::detail::edit_snapshot(ui.impl, 77, before, previous_cursor, -1,
+                                       aino::detail::ime_edit_history_kind(edits));
+        }
+        check(ui.impl->edit_stack.get_if(77)->undo.size() == 1,
+              "two consecutive IME commits share an undo snapshot");
+        check(aino::detail::edit_undo(ui.impl, 77, &model, &cursor, &selection) && model.empty(),
+              "undo removes the whole consecutive IME typing group");
+    }
     aino::detail::apply_ime_edits(text, caret, anchor,
         {commit("cd"), erase(2, 0), commit("x")}, false);
     check(text == "abx" && caret == 3 && anchor == -1, "commit/delete/commit keeps order");
