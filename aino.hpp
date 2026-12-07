@@ -22268,7 +22268,10 @@ void Window::render() {
         ui.begin_frame(float(o->canvas.w) / o->scale, float(o->canvas.h) / o->scale, dt, o->scale);
         if (o->frame_cb_ptr) o->frame_cb_ptr();
         ui.end_frame();
-        if (clear_touch_hover) ui.repaint();
+        if (clear_touch_hover) {
+            s->content_render_next = true;
+            o->need_frame = true;
+        }
         if (s->profile) profile_ui = profile_now()-ui_started;
         // 帧末软键盘对账（只在内容帧做）：本帧 ime_pos 没触发 = 输入框失焦
         // → 收键盘。快速动画帧不绘制 UI、ime_owner 恒为 false，若在这里
