@@ -52,7 +52,7 @@ jobs:
       - name: Build Android APK
         run: python3 android/build_apk.py
       - name: Compile Android device fixture
-        run: cmake --build android/build/obj/arm64-v8a --target aino_android_icons_probe
+        run: cmake --build android/build/obj/arm64-v8a --target aino_android_touch_probe aino_android_icons_probe
       - name: Create and build a standalone application
         run: |
           python3 android/create_project.py "$RUNNER_TEMP/aino-starter" --package dev.aino.starter --name "Aino Starter"

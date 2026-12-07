@@ -1371,6 +1371,10 @@ struct Input {
      * @brief 当前指针逻辑坐标；已除以 DPI 缩放。
      */
     Vec2 mouse;                 // 逻辑坐标（已除以 DPI 缩放）
+    // Touch has no persistent mouse hover. During a scroll coordinates still
+    // follow the finger for wheel routing, but controls must not become hot.
+    bool pointer_hover = true;
+    bool touch_scrolling = false;
     /**
      * @brief 上一帧指针逻辑坐标。
      */
@@ -2008,7 +2012,7 @@ public:
     /**
      * @brief 读取当前调用层可见的输入快照。
      * @return 只供当前交互作用域借用的引用。
-     * @note 浮层、裁剪或测量可能屏蔽指针事件；鼠标坐标和键盘保留。自绘悬停使用 hovered()/pointer_available()，不要将此引用带入 deferred。
+     * @note 浮层、裁剪或测量可能屏蔽指针事件；鼠标坐标和键盘保留。自绘悬停使用 hovered()，滚动路由使用 pointer_available()，不要将此引用带入 deferred。
      */
     const Input& input() const;
     /**
@@ -2019,7 +2023,7 @@ public:
     const Input& raw_input() const;
     /**
      * @brief 判断当前层能否使用指针输入。
-     * @return 未被裁剪、浮层或测量屏蔽时为 true。
+     * @return 有指针悬停或触摸滚动，且未被裁剪、浮层或测量屏蔽时为 true；滚动可用不代表控件悬停。
      */
     bool pointer_available() const;
     /**
@@ -7133,7 +7137,7 @@ struct Ui::Impl {
         const Rect reg = clip_logic_on ? r.intersect(clip_logic_cur) : r;
         if (reg.empty()) return;
         if (hit_rects_next.size() < 4096) hit_rects_next.push_back(reg);
-        if (active == 0 && reg.contains(input.mouse.x, input.mouse.y)) {
+        if (input.pointer_hover && !input.touch_scrolling && active == 0 && reg.contains(input.mouse.x, input.mouse.y)) {
             next_hot_rect = reg;
             next_region_hit = true;
             next_hot_scope_id = state_scope_id;
@@ -7798,7 +7802,8 @@ const Input& Ui::input() const {
 }
 const Input& Ui::raw_input() const { return impl->input; }
 bool Ui::pointer_available() const {
-    return !impl->measure_on && !impl->gate_blocked_pointer() &&
+    return (impl->input.pointer_hover || impl->input.touch_scrolling) &&
+           !impl->measure_on && !impl->gate_blocked_pointer() &&
            !impl->clip_excludes(impl->input.mouse.x, impl->input.mouse.y);
 }
 const Theme& Ui::theme() const { return impl->theme; }
@@ -7884,7 +7889,8 @@ bool Ui::measuring() const { return impl->measure_on; }
 bool Ui::hovered(const Rect& box) {
     if (impl->measure_on) return false;
     impl->hover_region(box);
-    return box.contains(impl->input.mouse.x, impl->input.mouse.y)
+    return impl->input.pointer_hover && !impl->input.touch_scrolling
+        && box.contains(impl->input.mouse.x, impl->input.mouse.y)
         && !impl->clip_excludes(impl->input.mouse.x, impl->input.mouse.y)
         && !impl->gate_blocked_pointer();
 }
@@ -7953,7 +7959,7 @@ inline Interact interact(Ui::Impl* im, uint64_t id, const Rect& r, bool enabled,
         if (im->active == id) im->active = 0;   // 遮罩上松开不算点击
         return res;
     }
-    bool inside = enabled && r.contains(in.mouse.x, in.mouse.y);
+    bool inside = enabled && in.pointer_hover && !in.touch_scrolling && r.contains(in.mouse.x, in.mouse.y);
     // 裁剪区之外的东西**看得见才有资格被点**。滚动列表会把超出视口的行裁掉，
     // 那些行的矩形仍然落在坐标上（gallery 的页脚下方压着十几行），不判裁剪的话
     // 它们照样抢 hover / 点击。
@@ -8459,7 +8465,7 @@ Rect GlassPanel::draw(Ui& ui, const Rect& bounds, float radius, const Style& st)
 
     // Keep the title strip attached to the effective panel bounds on every frame.
     const Rect effective_drag_area(panel.x, panel.y, panel.w, std::min(panel.h, drag_height_));
-    if (effective_drag_area.contains(input.mouse)) ui.set_cursor(Cursor::Hand);
+    if (ui.hovered(effective_drag_area)) ui.set_cursor(Cursor::Hand);
     ui.glass(panel, radius, st);
     return panel;
 }
@@ -11345,7 +11351,8 @@ bool Ui::textarea(std::string* value, const Rect& box, const Style& st) {
     const float max_off  = std::max(0.0f, need_h - view_h);
     int   n_cp     = cp_base.back() + cps_n.back();
 
-    if (max_off > 0.0f && in.hovered && std::fabs(impl->input.wheel) > 0.001f) {
+    if (max_off > 0.0f && pointer_available() && box.contains(impl->input.mouse.x, impl->input.mouse.y)
+        && std::fabs(impl->input.wheel) > 0.001f) {
         tscroll = detail::clampf(tscroll - impl->input.wheel * 40.0f, 0.0f, max_off);
         repaint();
     }
@@ -12154,7 +12161,8 @@ void Ui::tooltip(const Rect& anchor, const std::string& text, const Style& st) {
     const uint64_t tid = impl->widget_id("tip", anchor, uint64_t(text.size() * 131u + 7u));
     float& since = impl->flags[tid * 7u + 5u];
     const Input& kin = impl->input;
-    if (!anchor.contains(kin.mouse.x, kin.mouse.y) || impl->gate_blocked_pointer()) {
+    if (!kin.pointer_hover || kin.touch_scrolling || !anchor.contains(kin.mouse.x, kin.mouse.y)
+        || impl->gate_blocked_pointer()) {
         since = 0.0f;                 // 离开即重新计时，回来要再等一次
         return;
     }
@@ -13620,7 +13628,7 @@ void Ui::hover_card(const Rect& anchor, Vec2 content,
     if (!draw || content.x <= 0.0f || content.y <= 0.0f) return;
     const Input& kin = impl->input;
     impl->hover_region(anchor);       // 同上：锚点不是 interact 控件
-    if (!anchor.contains(kin.mouse.x, kin.mouse.y)) return;
+    if (!kin.pointer_hover || kin.touch_scrolling || !anchor.contains(kin.mouse.x, kin.mouse.y)) return;
     if (impl->gate_blocked_pointer()) return;
 
     // 和 popover 同一套面板：r12、只有投影（悬停卡片是"轻气泡"，不是卡片）
@@ -14191,8 +14199,7 @@ bool Ui::split_pane(float* ratio, const Rect& box, Rect* first, Rect* second,
     if (vertical) handle = Rect(box.x + box.w * r - bar * 0.5f, box.y, bar, box.h);
     else          handle = Rect(box.x, box.y + box.h * r - bar * 0.5f, box.w, bar);
 
-    const bool hot = handle.contains(impl->input.mouse.x, impl->input.mouse.y);
-    impl->hover_region(handle);       // 分隔条靠光标形状反馈，得能被"唤醒"
+    const bool hot = hovered(handle);
     if (hot) set_cursor(vertical ? Cursor::ResizeH : Cursor::ResizeV);
 
     bool dragging = impl->flags[id] > 0.5f;
@@ -14275,7 +14282,7 @@ inline float scrollbar_alpha(Ui::Impl* ui, uint64_t id, bool hot, bool moved) {
 inline bool scrollbar_interact(Ui::Impl* ui, uint64_t id, const Rect& box, float max_offset, float& offset) {
     const ScrollbarGeom g = scrollbar_geom(box, offset, max_offset);
     const Input& kin = ui->input;
-    const bool on_track = g.track.contains(kin.mouse.x, kin.mouse.y);
+    const bool on_track = kin.pointer_hover && !kin.touch_scrolling && g.track.contains(kin.mouse.x, kin.mouse.y);
     ui->hover_region(g.track);        // 悬停要变亮，时钟靠帧推进
     if (ui->gate_blocked_pointer()) return on_track;   // 浮层打开时不许动下层滚动条
 
@@ -21283,8 +21290,7 @@ struct AndroidState {
     // 竖向进滚动模式（撤销按压、合成滚轮），横向保持按压拖动（滑块/拖动条）。
     // 0 = 未定，1 = 竖向（滚动），2 = 横向（拖动）。
     int      gesture_axis = 0;
-    // 纵向手势：控件不再收到"按住"（避免滚动时误触），但 pressed 边沿**保留** ——
-    // 它是控件认领 active 的唯一依据，清掉会导致抬起时无人认领、点击丢失。
+    // 纵向手势独占本次触摸：取消尚未消费的按下，抬手也不能恢复点击资格。
     bool     touch_scroll = false;
     float    touch_start_x = 0.0f, touch_start_y = 0.0f, touch_last_y = 0.0f;
     uint64_t click_time_ms = 0;
@@ -21760,12 +21766,11 @@ inline void android_touch_begin(AndroidState* s, float px, float py) {
 // 的自然漂移常达 10~15px，阈值太小会把"想点击"误判成"想滚动"—— 表现是
 // 按下有反馈、抬手却不生效（多点几次才中，且状态直接跳变、跳过动画）。
 inline constexpr float kAinoTouchSlop = 24.0f;
-// 纵向位移超过它的两倍才算"真的在滚动"，否则仍按点击处理（滚动一格约 60px，
-// 滑不到半格不构成滚动意图）。
-inline constexpr float kAinoScrollCancel = 48.0f;
 
 inline void android_touch_move(AndroidState* s, float px, float py) {
     const float ds = s->owner->scale / s->render_scale;
+    s->mx = px;
+    s->my = py;
     if (!s->btn_down[0] && s->gesture_axis != 1) { s->mx = px; s->my = py; return; }
     const float dx = px - s->touch_start_x, dy = py - s->touch_start_y;
     if (s->gesture_axis == 0) {
@@ -21780,9 +21785,8 @@ inline void android_touch_move(AndroidState* s, float px, float py) {
         if (std::fabs(dy) >= std::fabs(dx) * 1.5f) {
             s->gesture_axis = 1;   // 竖向 → 滚动：控件不再"按住"
             s->touch_scroll = true;
-            s->btn_down[0] = false;   // 但保留 btn_pressed 边沿（见字段注释）
-            s->mx = s->touch_start_x;
-            s->my = s->touch_start_y;
+            s->btn_down[0] = false;
+            s->btn_pressed[0] = false; // DOWN/MOVE may be drained before the same frame.
         } else {
             s->gesture_axis = 2;   // 横向 → 保持按压拖动（滑块、拖动条跟手）。
         }
@@ -21798,13 +21802,11 @@ inline void android_touch_move(AndroidState* s, float px, float py) {
 }
 
 inline void android_touch_end(AndroidState* s, bool cancel, float py) {
+    if (cancel || s->touch_scroll) s->btn_pressed[0] = false;
     if (!cancel) {
-        // 竖向滑动但幅度很小（不足一格滚动）→ 仍算点击：滚动模式只是为了
-        // 让控件别跟着手指走，抬手时按总位移把点击补回来。
-        const float ds = s->owner->scale / s->render_scale;
-        const bool scrolled_away = s->touch_scroll
-            && std::fabs(py - s->touch_start_y) > kAinoScrollCancel * ds;
-        if (!s->touch_scroll || !scrolled_away) {
+        // Once scrolling owns the gesture, UP must never become a click, even
+        // if the finger returns near the starting point.
+        if (!s->touch_scroll) {
             s->btn_released[0] = true;
             s->ime_tap_rearm = true;   // 一次点击完成：可能意图唤出键盘（由 ime_pos 决定）
         }
@@ -21831,6 +21833,7 @@ inline int32_t android_handle_input(AndroidApp* app, AInputEvent* e) {
             case AMOTION_EVENT_ACTION_POINTER_DOWN:
                 if (s->gesture_axis != 1) {   // 第二根手指：一律转入滚动
                     s->gesture_axis = 1;
+                    s->touch_scroll = true;
                     s->btn_down[0] = false;
                     s->btn_pressed[0] = false;
                     s->touch_last_y = py;
@@ -21840,6 +21843,7 @@ inline int32_t android_handle_input(AndroidApp* app, AInputEvent* e) {
                 android_touch_move(s, px, py);
                 break;
             case AMOTION_EVENT_ACTION_UP:
+                s->mx = px; s->my = py;
                 android_touch_end(s, false, py);
                 break;
             case AMOTION_EVENT_ACTION_POINTER_UP: {
@@ -21950,6 +21954,11 @@ inline void android_feed_input(AndroidState* s) {
     in.mouse = Vec2(s->mx / ds, (s->my + float(s->ime_pan) / s->render_scale) / ds);
     in.mouse_prev = prev;
     in.mouse_delta = Vec2(in.mouse.x - prev.x, in.mouse.y - prev.y);
+    in.touch_scrolling = s->touch_scroll || (s->wheel != 0.f && !s->btn_down[0]);
+    in.pointer_hover = !in.touch_scrolling && (s->btn_down[0] || s->btn_released[0]);
+    if (in.touch_scrolling || (!s->btn_down[0] && !s->btn_released[0])) {
+        u->active = 0; u->active_scope_id = 0;
+    }
     for (int i = 0; i < 3; ++i) { in.pressed[i] = s->btn_pressed[i]; in.released[i] = s->btn_released[i]; in.down[i] = s->btn_down[i]; }
     in.wheel = s->wheel;
     in.double_click = (s->clicks >= 2);
@@ -22245,6 +22254,9 @@ void Window::render() {
     uint8_t* base = o->canvas.px;
     if (content_render) {
         detail::android_feed_input(s);
+        // Release still participates in click hit-testing. One subsequent content
+        // frame clears touch hover even for passive, non-animated hover visuals.
+        const bool clear_touch_hover = o->ui.impl->input.released[0] && !o->ui.impl->input.down[0];
         o->need_frame = false;
         detail::ScopeExit frame_cleanup([o] {
             if (o->ui.impl->frame_open) { o->ui.impl->abort_frame(); o->need_frame = true; }
@@ -22256,6 +22268,10 @@ void Window::render() {
         ui.begin_frame(float(o->canvas.w) / o->scale, float(o->canvas.h) / o->scale, dt, o->scale);
         if (o->frame_cb_ptr) o->frame_cb_ptr();
         ui.end_frame();
+        if (clear_touch_hover) {
+            s->content_render_next = true;
+            o->need_frame = true;
+        }
         if (s->profile) profile_ui = profile_now()-ui_started;
         // 帧末软键盘对账（只在内容帧做）：本帧 ime_pos 没触发 = 输入框失焦
         // → 收键盘。快速动画帧不绘制 UI、ime_owner 恒为 false，若在这里
