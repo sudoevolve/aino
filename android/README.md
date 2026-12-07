@@ -43,3 +43,14 @@ FreeType 在首次构建时下载，不需要手动编译或安装运行库。
 `attach/showIme/hideIme/detach` 都携带当前窗口的 `long generation`；
 旧 Activity 的异步回调会被拒绝。删除通过 `imeDeleteSurrounding` 传递选区两侧的
 实际长度，区分 UTF-16 单元和 Unicode 码点；提交与删除按到达顺序应用。
+
+## 帧缓存和可选性能日志
+
+完整帧缓存仅在输入焦点或软键盘平移需要时更新，普通浏览不复制整帧。
+缓存无效或尺寸变化时先完整绘制，再允许键盘动画复用。
+
+启动前通过 `adb shell setprop debug.aino.profile 1` 开启分段日志，重启应用后
+使用 `adb logcat -s aino-perf:I` 读取。日志包含帧尺寸、完整／复用帧标志、总耗时、
+锁缓冲、UI、缓存复制、提交和图片／模糊／填充／文字／阴影耗时，单位为微秒。
+图元分项属于 UI 耗时，不应重复相加；这也不是系统实际呈现的 FPS。
+完成定位后设置 `debug.aino.profile 0` 并重启应用。默认关闭，无需应用修改代码。
