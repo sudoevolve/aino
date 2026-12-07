@@ -249,14 +249,7 @@ static void test_sidebar_and_overlay_keyboard() {
         d.key(aino::KEY_TAB, draw);
         d.key(aino::KEY_ENTER, draw);
         check(selected == -1, "Opening Enter does not also activate the first menu action");
-        const float row_h = std::max(trigger.h, 24.0f);
-        const float list_w = std::max(trigger.w,
-            std::max(h.ui.text_width(items[0], h.ui.theme().font_size, 500),
-                     std::max(h.ui.text_width(items[1], h.ui.theme().font_size, 500),
-                              h.ui.text_width(items[2], h.ui.theme().font_size, 500))) + 34.0f);
-        const Rect second(trigger.x + 4.0f, trigger.bottom() + 8.0f + row_h, list_w - 8.0f, row_h);
-        const uint64_t second_id = aino::detail::make_id("menu_item", second,
-            aino::detail::make_id("menu", trigger) + 1u);
+        const uint64_t second_id = aino::detail::popup_item_id(aino::detail::make_id("menu", trigger), 1);
         d.key(aino::KEY_DOWN, draw);
         check(h.ui.focused_id() == reinterpret_cast<void*>(uintptr_t(second_id)),
               "Arrow Down moves menu focus to the next item");
@@ -990,6 +983,16 @@ static void test_hover_card() {
     d.move(350.0f, 260.0f, draw);
     d.idle(draw);
     check(drawn == before, "鼠标移开 → 不再画");
+    auto clipped = [&] {
+        ui.push_clip({0, 0, 20, 20});
+        ui.hover_card(anchor, {120, 60}, [&](const Rect&) { ++drawn; });
+        ui.pop_clip();
+    };
+    d.move(anchor.cx(), anchor.cy(), clipped);
+    check(drawn == before, "clipped anchor cannot open a hover card");
+    auto disabled = [&] { ui.hover_card(anchor, {120, 60}, [&](const Rect&) { ++drawn; }, aino::Style().off()); };
+    d.idle(disabled);
+    check(drawn == before, "disabled hover card cannot call its content renderer");
 }
 
 // ---------------------------------------------------------------- 16. 不越界
@@ -1056,6 +1059,34 @@ static void test_combobox_unicode_and_viewport() {
     d.type("X", draw);
     check(ui.impl->strings[id] == "a\xCC\x81" "Xb", "combobox mouse caret converts codepoints to grapheme units");
     d.key(aino::KEY_ESC, draw);
+    check(!ui.impl->gate_next && ui.impl->defer.empty(), "combobox dismissal leaves no stale popup gate or draw callback");
+}
+
+static void test_popup_modality_and_disabled_popover() {
+    Surface s(420, 300);
+    Harness h(&s);
+    Driver d{h.ui, 420, 300};
+    auto& ui = h.ui;
+    const Rect box(20, 20, 180, 32);
+    auto bar = [&] { ui.menubar({"File", "Edit"}, {{"one", "two"}, {"copy", "paste"}}, box); };
+    d.click(45, 35, bar);
+    d.click(45, 35, bar);
+    d.move(350, 250, bar);
+    for (int i = 0; i < 60; ++i) d.idle(bar);
+    const auto bar_id = ui.impl->widget_id("menubar", box);
+    check(ui.impl->anim[bar_id * 97u] == 0, "closed menubar has no stuck mouse-focus highlight");
+
+    bool open = true;
+    int calls = 0;
+    auto popover = [&] { ui.popover("Details", &open, box, {100, 60}, [&](const Rect&) { ++calls; }, aino::Style().off()); };
+    d.idle(popover);
+    check(!open && calls == 0 && !ui.impl->gate_next, "disabling an open popover closes its interaction and callback");
+
+    auto context = [&] { ui.context_menu({0, 0, 420, 300}, {"one", "two", "three"}, nullptr); };
+    d.right_click(250, 255, context);
+    const auto menu_bounds = ui.impl->gate_next_allow[ui.impl->gate_next_allow_n - 1];
+    check(menu_bounds.bottom() < 255 && menu_bounds.h == 80,
+          "short context menu opens fully above instead of collapsing to one row below");
 }
 
 int main() {
@@ -1084,6 +1115,7 @@ int main() {
     test_grapheme_boundaries();
     test_textarea_tab_navigation();
     test_combobox_unicode_and_viewport();
+    test_popup_modality_and_disabled_popover();
     std::printf("=== 通过 %d 项，失败 %d 项 ===\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

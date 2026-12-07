@@ -6998,10 +6998,12 @@ struct Ui::Impl {
     bool hover_would_change(float x, float y) const {
         if (active != 0 || input.down[0] || input.down[1] || input.down[2])
             return true;                              // 控件或自定义拖动中：位置会影响画面
-        if (hot_rect_valid) return !hot_rect.contains(x, y);
+        if (gate_next && focus_id && !focus_by_mouse) return true; // pointer takes over keyboard popup navigation
+        // Parent regions can contain multiple interactive children. Compare all
+        // boundaries so movement between those children cannot be skipped.
         for (const Rect& r : hit_rects)
-            if (r.contains(x, y)) return true;        // 从空白进了某个控件
-        return false;                                 // 空白 → 空白
+            if (r.contains(x, y) != r.contains(input.mouse.x, input.mouse.y)) return true;
+        return hot_rect_valid && !hot_rect.contains(x, y);
     }
 
     // 无 interact 调用的控件也需登记悬停区，保证进出区域时触发重绘。
@@ -7033,13 +7035,16 @@ struct Ui::Impl {
     uint64_t navigation_activated = 0;
     FocusTarget popup_return_focus;
     FocusTarget frame_start_focus;
+    bool popup_return_focus_by_mouse = false;
+    bool frame_start_focus_by_mouse = false;
 
-    void focus_target(const FocusTarget& target) {
+    void focus_target(const FocusTarget& target, bool by_mouse = false) {
+        if (focus_by_mouse != by_mouse && request_repaint) request_repaint();
+        focus_by_mouse = by_mouse;
         if (focus_id == target.id && focus_scope_id == target.scope) return;
         paste.reset();
         focus_id = target.id; focus_scope_id = target.scope;
         focus = reinterpret_cast<void*>(static_cast<uintptr_t>(target.id));
-        focus_by_mouse = false;
         caret_blink = 0.0f;
         sel_anchor = -1;
         ime_comp.clear();
@@ -7183,7 +7188,10 @@ struct Ui::Impl {
     //     传入口的 seq+1 就漏挡：侧栏先画 select、紧接着画列表项，那些列表项
     //     的序号更大，会被判成"在弹层上面"，点击直接穿到列表项上。
     void gate_claim(const Rect& r, uint64_t z) {
-        if (!gate_on && !gate_next) popup_return_focus = frame_start_focus;
+        if (!gate_on && !gate_next) {
+            popup_return_focus = frame_start_focus;
+            popup_return_focus_by_mouse = frame_start_focus_by_mouse;
+        }
         if (gate_next_allow_n < GATE_SLOTS) {
             gate_next_allow[gate_next_allow_n] = r;
             gate_next_allow_z[gate_next_allow_n] = z;
@@ -7487,6 +7495,7 @@ void Ui::release_state_scope(uint64_t id) {
 
 void Ui::begin_frame(float w, float h, float dt, float dpi) {
     impl->frame_start_focus = {impl->focus_id, impl->focus_scope_id};
+    impl->frame_start_focus_by_mouse = impl->focus_by_mouse;
     impl->frame_open = true;
     impl->timed_repaint = false;
     impl->clear_used = false;
@@ -7515,15 +7524,10 @@ void Ui::begin_frame(float w, float h, float dt, float dpi) {
     impl->focus_target_ids.clear();
     impl->activation_taken = false;
     impl->defer.clear();
-    impl->hot = impl->next_hot;
-    impl->hot_scope_id = impl->next_hot_scope_id;
     impl->next_hot = 0;
     impl->next_hot_scope_id = 0;
-    impl->hot_rect = impl->next_hot_rect;
-    impl->hot_rect_valid = (impl->hot != 0 || impl->next_region_hit) && impl->hot_rect.w > 0.0f;
     impl->next_hot_rect = Rect{};
     impl->next_region_hit = false;
-    impl->hit_rects.swap(impl->hit_rects_next);
     impl->hit_rects_next.clear();
     // 滚轮归属用的滚动区快照：上一帧收集完的搬到 scroll_memo，本帧重新收集。
     impl->scroll_memo.swap(impl->scroll_memo_next);
@@ -7578,10 +7582,11 @@ void Ui::end_frame() {
                 return (int(a.z >= Impl::Z_FRAME_END) * 2 + int(a.navigation))
                     < (int(b.z >= Impl::Z_FRAME_END) * 2 + int(b.navigation));
             });
-            impl->focus_target(*front);
+            impl->focus_target(*front, impl->input.pressed[0] || impl->input.pressed[1]
+                || impl->input.released[0] || impl->input.released[1] || impl->focus_by_mouse);
         }
     } else if (impl->gate_on) {
-        impl->focus_target(impl->popup_return_focus);
+        impl->focus_target(impl->popup_return_focus, impl->popup_return_focus_by_mouse && impl->focus_by_mouse);
     }
     if (!impl->input.ctrl() && !impl->input.alt() && !impl->input.super()
         && (impl->input.key_hit(KEY_UP) || impl->input.key_hit(KEY_DOWN)
@@ -7636,6 +7641,14 @@ void Ui::end_frame() {
     impl->released_state_scopes.clear();
     if (impl->released_state_scopes.capacity() > 64)
         std::vector<uint64_t>().swap(impl->released_state_scopes);
+
+    // Publish the frame we just drew before the event loop decides whether the
+    // next pointer motion needs a frame. A one-frame-old snapshot misses popups.
+    impl->hot = impl->next_hot;
+    impl->hot_scope_id = impl->next_hot_scope_id;
+    impl->hot_rect = impl->next_hot_rect;
+    impl->hot_rect_valid = (impl->hot != 0 || impl->next_region_hit) && !impl->hot_rect.empty();
+    impl->hit_rects.swap(impl->hit_rects_next);
 
     // 清掉"本帧一次性"的输入事件
     Input& in = impl->input;
@@ -7770,6 +7783,10 @@ bool Ui::hovered(const Rect& box) {
 //  hover 等状态的帧间插值
 // -----------------------------------------------------------------------------
 namespace detail {
+inline float transition_dt(float dt) {
+    // Idle time precedes the new interaction; it must not finish its transition.
+    return dt > 1.0f / 15.0f ? 1.0f / 60.0f : dt;
+}
 inline float animate_value(Ui::Impl* im, uint64_t id, float target, float speed = 14.0f) {
     // 测量不能创建动画状态；否则首次显示时会把选中控件从零重新播放。
     if (im->measure_on) {
@@ -7782,7 +7799,7 @@ inline float animate_value(Ui::Impl* im, uint64_t id, float target, float speed 
         if (cur != target) { cur = target; if (im->request_repaint) im->request_repaint(); }
         return cur;
     }
-    cur += d * clampf(im->dt * speed, 0.0f, 1.0f);
+    cur += d * (1.0f - std::exp(-std::max(speed, 0.0f) * transition_dt(im->dt)));
     if (im->request_repaint) im->request_repaint();   // 动画没结束，继续要帧
     return cur;
 }
@@ -7832,6 +7849,9 @@ inline Interact interact(Ui::Impl* im, uint64_t id, const Rect& r, bool enabled,
     }
     // 浮层打开时，遮罩上的鼠标不属于任何下层控件；被浮层盖住的控件同样不算。
     // 少了这一句，点遮罩 / 点面板都会同时点到它下面的按钮 —— 最典型的穿透。
+    // Register visible bounds even while the pointer is outside the popup gate:
+    // entering one of these bounds must be able to wake hover rendering.
+    if (im->hit_rects_next.size() < 4096) im->hit_rects_next.push_back(focus_box);
     if (im->gate_blocked(z, in.mouse.x, in.mouse.y)) {
         if (im->active == id) im->active = 0;   // 遮罩上松开不算点击
         return res;
@@ -7841,14 +7861,10 @@ inline Interact interact(Ui::Impl* im, uint64_t id, const Rect& r, bool enabled,
     // 那些行的矩形仍然落在坐标上（gallery 的页脚下方压着十几行），不判裁剪的话
     // 它们照样抢 hover / 点击。
     if (inside && im->clip_excludes(in.mouse.x, in.mouse.y)) inside = false;
-    if (enabled && im->hit_rects_next.size() < 4096) {
-        const Rect reg = im->clip_logic_on ? r.intersect(im->clip_logic_cur) : r;
-        if (!reg.empty()) im->hit_rects_next.push_back(reg);
-    }
     if (inside) {
         res.hovered = true;
         if (im->active == 0) {
-            im->next_hot = id; im->next_hot_rect = r; im->next_hot_scope_id = im->state_scope_id;
+            im->next_hot = id; im->next_hot_rect = focus_box; im->next_hot_scope_id = im->state_scope_id;
         }
         // 一帧里可能有多个控件都包含指针（叠放的、或没被裁干净的），但"按下"
         // 只属于一个控件：谁先画谁先认领。少了这道闸，一次点击会被后面的控件
@@ -8362,7 +8378,8 @@ float Ui::tween(uint64_t id, float target, float duration, Easing e) {
         tw.t = duration; tw.dur = duration; tw.e = e;
         return target;
     }
-    if (target != tw.to) {
+    const bool retargeted = target != tw.to;
+    if (retargeted) {
         // 从**当前显示值**重新起跑：目标中途改变不会跳变
         tw.from = impl->tween_now(tw);
         tw.to   = target;
@@ -8371,7 +8388,7 @@ float Ui::tween(uint64_t id, float target, float duration, Easing e) {
         tw.e    = e;
     }
     if (tw.t < tw.dur) {
-        tw.t += impl->dt;
+        tw.t += retargeted ? detail::transition_dt(impl->dt) : impl->dt;
         if (tw.t >= tw.dur) tw.t = tw.dur;
         repaint();                          // 只有还在跑才要帧
     }
@@ -8400,7 +8417,8 @@ Color Ui::tween_color(uint64_t id, const Color& target, float duration, Easing e
         ct.t = duration; ct.dur = duration; ct.e = e;
         return target;
     }
-    if (target.r != ct.to.r || target.g != ct.to.g || target.b != ct.to.b || target.a != ct.to.a) {
+    const bool retargeted = target.r != ct.to.r || target.g != ct.to.g || target.b != ct.to.b || target.a != ct.to.a;
+    if (retargeted) {
         const float k = ct.dur > 0.0001f ? clampf(ct.t / ct.dur, 0.0f, 1.0f) : 1.0f;
         const float ek = (ct.e ? ct.e : easing::out_cubic)(k);
         ct.from = Color(uint8_t(float(ct.from.r) + (float(ct.to.r) - float(ct.from.r)) * ek),
@@ -8413,7 +8431,7 @@ Color Ui::tween_color(uint64_t id, const Color& target, float duration, Easing e
         ct.e   = e;
     }
     if (ct.t < ct.dur) {
-        ct.t += impl->dt;
+        ct.t += retargeted ? detail::transition_dt(impl->dt) : impl->dt;
         if (ct.t >= ct.dur) ct.t = ct.dur;
         repaint();
     }
@@ -9152,9 +9170,7 @@ inline void paint_menu(Ui& ui, const Rect& list,
     // 菜单行使用中性色悬停高亮。
     const Color hover_bg = th.is_dark() ? Color::hex(0x141414) : Color::hex(0xE6E6E6);
     for (size_t i = 0; i < rects.size() && i < items.size(); ++i) {
-        const bool focused = !ui.impl->focus_by_mouse
-            && ui.impl->focus_id == ids[i];
-        const float t_h = animate_value(ui.impl, ids[i] * 83u + 1u, (hov[i] || focused) ? 1.0f : 0.0f, 20.0f);
+        const float t_h = animate_value(ui.impl, ids[i] * 83u + 1u, hov[i] ? 1.0f : 0.0f, 20.0f);
         if (t_h > 0.02f) ui.fill_rect_s(rects[i], hover_bg.scaled_alpha(t_h), 8.0f, 0.35f);
         const Color fg = th.label;
         const float left = rects[i].x + (show_check ? 24.0f : 10.0f);
@@ -9206,7 +9222,8 @@ inline void grab_focus(Ui::Impl* im, uint64_t id) {
     im->focus_id = id;
     im->focus_scope_id = im->state_scope_id;
     im->caret_blink = 0.0f;
-    im->focus_by_mouse = im->input.pressed[0] || im->input.pressed[1];
+    im->focus_by_mouse = im->input.pressed[0] || im->input.pressed[1]
+        || im->input.released[0] || im->input.released[1];
 }
 inline void drop_focus(Ui::Impl* im) {
     im->focus = nullptr; im->focus_id = 0; im->focus_scope_id = 0; im->paste.reset();
@@ -9247,7 +9264,10 @@ inline PopupChoice popup_choices(Ui& ui, uint64_t id, const Rect& anchor,
     const int count = int(items.size());
     const float below = std::max(0.0f, ui.height() - anchor.bottom() - 8.0f);
     const float above = std::max(0.0f, anchor.y - 8.0f);
-    const bool down = below >= item_h + 8.0f || below >= above;
+    const float desired_height = float(count) * item_h + 8.0f;
+    // Prefer the side that fits the whole menu; fitting a single row below must
+    // not collapse a short menu when there is ample room above the anchor.
+    const bool down = below >= desired_height || below >= above;
     const float available = std::max(down ? below : above, item_h + 8.0f);
     const int rows = std::max(1, std::min(count, int((available - 8.0f) / item_h)));
     const float h = float(rows) * item_h + 8.0f;
@@ -9257,8 +9277,10 @@ inline PopupChoice popup_choices(Ui& ui, uint64_t id, const Rect& anchor,
                4.0f, std::max(4.0f, ui.height() - h - 4.0f)), w, h);
     float& saved_hi = im->flags[hash_combine(id, 0x706f706869ull)];
     float& saved_first = im->flags[hash_combine(id, 0x706f706f6666ull)];
+    float& saved_rows = im->flags[hash_combine(id, 0x706f70726f7773ull)];
     int hi = clampi(int(saved_hi), 0, count - 1);
     int first = clampi(int(saved_first), 0, std::max(0, count - rows));
+    const int previous_first = first, previous_rows = int(saved_rows);
     const auto item_id = [id](int i) { return popup_item_id(id, i); };
     if (opened) { hi = clampi(selected, 0, count - 1); grab_focus(im, item_id(hi)); }
     bool item_focus = is_focused(im, item_id(hi));
@@ -9268,23 +9290,30 @@ inline PopupChoice popup_choices(Ui& ui, uint64_t id, const Rect& anchor,
     }
     const Input& keys = im->input;
     const bool navigate = item_focus || is_focused(im, id);
+    const bool keyboard_navigation = keys.key_hit(KEY_DOWN) || keys.key_hit(KEY_UP)
+        || keys.key_hit(KEY_HOME) || keys.key_hit(KEY_END)
+        || keys.key_hit(KEY_PAGEDOWN) || keys.key_hit(KEY_PAGEUP);
     bool follow = opened;
-    if (navigate && !opened) {
-        const int previous = hi;
+    if (navigate && !opened && keyboard_navigation) {
+        if (im->focus_by_mouse && !list.contains(keys.mouse))
+            hi = keys.key_hit(KEY_UP) ? count : -1;
         hi = clampi(hi + keys.key_times(KEY_DOWN) - keys.key_times(KEY_UP), 0, count - 1);
         if (keys.key_hit(KEY_HOME)) hi = 0;
         if (keys.key_hit(KEY_END)) hi = count - 1;
         if (keys.key_hit(KEY_PAGEDOWN)) hi = std::min(count - 1, hi + rows);
         if (keys.key_hit(KEY_PAGEUP)) hi = std::max(0, hi - rows);
-        follow = hi != previous || keys.key_hit(KEY_HOME) || keys.key_hit(KEY_END);
-        if (follow) { grab_focus(im, item_id(hi)); if (im->request_repaint) im->request_repaint(); }
+        follow = true;
+        grab_focus(im, item_id(hi)); im->focus_by_mouse = false;
+        if (im->request_repaint) im->request_repaint();
     }
     if (follow) first = clampi(first, std::max(0, hi - rows + 1), std::min(hi, count - rows));
     if (list.contains(keys.mouse) && !im->gate_blocked(Ui::Impl::Z_FRAME_END, keys.mouse.x, keys.mouse.y)
         && std::fabs(keys.wheel) > .001f) {
         first = clampi(first - int(std::round(keys.wheel * 3.0f)), 0, count - rows);
     }
-    saved_hi = float(hi); saved_first = float(first);
+    const bool pointer_navigation = !keyboard_navigation && (keys.mouse_delta.x != 0 || keys.mouse_delta.y != 0
+        || keys.pressed[0] || keys.pressed[1] || std::fabs(keys.wheel) > .001f);
+    if (navigate && pointer_navigation) im->focus_by_mouse = true;
     std::vector<std::string> visible;
     std::vector<Rect> rects;
     std::vector<uint64_t> ids;
@@ -9297,13 +9326,25 @@ inline PopupChoice popup_choices(Ui& ui, uint64_t id, const Rect& anchor,
             const int i = first + r;
             const Rect row(list.x + 4, list.y + 4 + float(r) * item_h, list.w - 8, item_h);
             const uint64_t target = item_id(i);
+            if (opened || i < previous_first || i >= previous_first + previous_rows)
+                im->anim[target * 83u + 1u] = 0.0f;
             const auto hit = interact(im, target, row, true);
             visible.push_back(items[size_t(i)]); rects.push_back(row); ids.push_back(target);
-            hover.push_back(uint8_t(hit.hovered || (item_focus && i == hi)));
+            hover.push_back(uint8_t(hit.hovered));
+            if (hit.hovered && pointer_navigation) {
+                hi = i; grab_focus(im, target); im->focus_by_mouse = true;
+            }
             if (hit.hovered) ui.set_cursor(Cursor::Arrow);
             if (hit.clicked) result.index = i;
         }
     }
+    // A keyboard candidate and a pointer hover are distinct. Moving the pointer
+    // takes over the highlight; merely retaining focus must not light the first row.
+    if (!im->focus_by_mouse) {
+        for (int r = 0; r < rows; ++r)
+            hover[size_t(r)] = uint8_t(is_focused(im, item_id(first + r)));
+    }
+    saved_hi = float(hi); saved_first = float(first); saved_rows = float(rows);
     result.dismissed = keys.key_pressed[KEY_ESC]
         || (!opened && (keys.pressed[0] || keys.pressed[1]) && !list.contains(keys.mouse)
             && !anchor.contains(keys.mouse) && !(keep_open_area && keep_open_area->contains(keys.mouse)));
@@ -10743,7 +10784,8 @@ bool Ui::tabs_impl(const std::vector<std::string>& labels, int* index, const Rec
         const Rect close(item.right() - 6.0f - close_side, item.cy() - close_side * 0.5f, close_side, close_side);
         Rect hit = item;
         if (closable) hit.w = std::max(0.0f, close.x - item.x - 2.0f);
-        uint64_t id = impl->widget_id("tab", item, base_id + i, st.identity ? base_id + i : 0);
+        // Scrolling changes geometry, not the identity of a tab or its animation.
+        uint64_t id = impl->widget_id("tab", item, 0, detail::hash_combine(base_id, uint64_t(i) + 1));
         detail::Interact in = detail::interact(impl, id, hit, !st.disabled);
         if (in.hovered) set_cursor(Cursor::Arrow);
         if (in.clicked && *index != int(i)) { *index = int(i); changed = true; }
@@ -10762,16 +10804,18 @@ bool Ui::tabs_impl(const std::vector<std::string>& labels, int* index, const Rec
                 Color sel_bg = !st.border_color.is_none() ? st.border_color : th.tint;
                 sel_bg.a = uint8_t(float(sel_bg.a) * t_sel + 0.5f);
                 fill_rect_s(seg, sel_bg, sr, 0.35f);
-            } else if (t_hov > 0.02f) {
+            }
+            if (t_hov * (1.0f - t_sel) > 0.02f) {
                 // 悬停只浮一层 3%（参考资料 Idle 没有 hover 态，这层是给指针的反馈下限）
-                fill_rect_s(seg, th.fill4.scaled_alpha(t_hov), sr, 0.35f);
+                fill_rect_s(seg, th.fill4.scaled_alpha(t_hov * (1.0f - t_sel)), sr, 0.35f);
             }
         } else {
             // 标签栏：选中 = 3% 圆角底（参考资料 44×29 的 Item 就是 r6 + #00000008），
             // 悬停 = 同款更淡的一层。没有下划线、没有滑块。
             const Rect seg = item.inset(2.0f, 2.0f);
             if (t_sel > 0.02f) fill_rect_s(seg, th.fill4.scaled_alpha(t_sel), 6.0f, 0.35f);
-            else if (t_hov > 0.02f) fill_rect_s(seg, th.fill5.scaled_alpha(t_hov), 6.0f, 0.35f);
+            if (t_hov * (1.0f - t_sel) > 0.02f)
+                fill_rect_s(seg, th.fill5.scaled_alpha(t_hov * (1.0f - t_sel)), 6.0f, 0.35f);
         }
 
         Style ts;
@@ -10781,8 +10825,8 @@ bool Ui::tabs_impl(const std::vector<std::string>& labels, int* index, const Rec
         ts.valign = VAlign::Middle;
         // 分段控件与标签栏分别使用各自的选中及未选中标签色。
         Color c;
-        if (pill) c = (*index == int(i)) ? detail::on_color(th.tint) : th.label;
-        else      c = (*index == int(i)) ? th.label : th.label2;
+        if (pill) c = th.label.mix(detail::on_color(th.tint), t_sel);
+        else      c = th.label2.mix(th.label, t_sel);
         if (st.disabled) c.a = uint8_t(float(c.a) * 0.45f);
         Rect text_box = item;
         const Color dot = indicator(i);
@@ -10794,7 +10838,7 @@ bool Ui::tabs_impl(const std::vector<std::string>& labels, int* index, const Rec
         if (closable) text_box.w = std::max(0.0f, text_box.w - 22.0f);
         draw_text(labels[i], text_box, c, ts);
         if (closable) {
-            Style button_style = Style().ghost();
+            Style button_style = Style().ghost().id(detail::hash_combine(id, 0x636c6f7365ull));
             button_style.disabled = st.disabled;
             if (icon_button("", close, button_style)) *options.close_index = int(i);
             system_icon(SystemIcon::Close, close.inset(close_side * 0.28f),
@@ -12091,7 +12135,8 @@ void Ui::tooltip(const Rect& anchor, const std::string& text, const Style& st) {
     const uint64_t tid = impl->widget_id("tip", anchor, uint64_t(text.size() * 131u + 7u));
     float& since = impl->flags[tid * 7u + 5u];
     const Input& kin = impl->input;
-    if (!anchor.contains(kin.mouse.x, kin.mouse.y) || impl->gate_blocked_pointer()) {
+    if (!anchor.contains(kin.mouse.x, kin.mouse.y) || impl->clip_excludes(kin.mouse.x, kin.mouse.y)
+        || impl->gate_blocked_pointer()) {
         since = 0.0f;                 // 离开即重新计时，回来要再等一次
         return;
     }
@@ -12286,10 +12331,10 @@ MenuPick Ui::menubar(const std::vector<std::string>& labels,
     // --- 顶级项视觉 ---
     for (size_t i = 0; i < labels.size(); ++i) {
         const bool focused = detail::is_focused(impl, top_ids[i]);
-        const bool act = (int(i) == open_idx) || focused;
+        const bool act = (int(i) == open_idx) || (focused && !impl->focus_by_mouse);
         const float t = detail::animate_value(impl, bar_id * 97u + i, (hov[i] || act) ? 1.0f : 0.0f, 20.0f);
         if (t > 0.02f)
-            fill_rect(trg[i], th.fill3.mix(th.label.with_alpha(10), t * 0.3f),
+            fill_rect(trg[i], th.fill3.mix(th.label.with_alpha(10), 0.3f).scaled_alpha(t),
                       std::max(0.0f, rad - 4.0f));
         Style ts;
         ts.font_size = fs;
@@ -12333,7 +12378,8 @@ MenuPick Ui::menubar(const std::vector<std::string>& labels,
                 repaint();
             }
         }
-    }    return pick;
+    }
+    return pick;
 }
 
 // 模态框。约定：在帧回调的**末尾**调用；返回 true 表示本帧处于打开态，
@@ -12552,13 +12598,14 @@ inline bool group_cell(Ui& ui, Ui::Impl* im, uint64_t id, const Rect& r, const s
     const Color pill = th.is_dark() ? Color::hex(0x3A3A3A) : Color::hex(0xE6E6E6);
     if (t_on > 0.01f) {
         ui.fill_rect_s(inner, pill.scaled_alpha(t_on), ir, 0.35f);
-    } else if (t_h > 0.01f) {
-        ui.fill_rect(inner, th.fill4.scaled_alpha(t_h * 0.7f), ir);
+    }
+    if (t_h * (1.0f - t_on) > 0.01f) {
+        ui.fill_rect(inner, th.fill4.scaled_alpha(t_h * (1.0f - t_on) * 0.7f), ir);
     }
 
     // 有选中语义的组：选中项 85%，其余 50%（参考资料 Segmented 就是这样分级的）；
     // 一次性动作的按钮组没有"选中"，所有标签都是主标签色。
-    Color fg = !selectable ? th.label : (on ? th.label : th.label2);
+    Color fg = !selectable ? th.label : th.label2.mix(th.label, t_on);
     if (st.disabled) fg.a = uint8_t(float(fg.a) * 0.45f);
     Style ts;
     ts.font_size = fs;
@@ -12589,18 +12636,18 @@ bool Ui::toggle_button(const std::string& label, bool* value, const Rect& box, c
     if (in.hovered) set_cursor(Cursor::Arrow);
     if (in.pressed) detail::grab_focus(impl, id);
 
-    const float t_on = detail::animate_state(impl, id * 97u + 1u, *value ? 1.0f : 0.0f, 22.0f);
-    const float t_h  = detail::animate_value(impl, id * 97u + 2u, in.hovered ? 1.0f : 0.0f, 18.0f);
-
     bool changed = false;
     if (in.clicked) { *value = !*value; changed = true; repaint(); }
+
+    const float t_on = detail::animate_state(impl, id * 97u + 1u, *value ? 1.0f : 0.0f, 22.0f);
+    const float t_h  = detail::animate_value(impl, id * 97u + 2u, in.hovered ? 1.0f : 0.0f, 18.0f);
 
     Color bg = st.bg;
     if (t_on > 0.01f) {
         bg = th.tint;
         bg.a = uint8_t(56.0f * t_on + 0.5f);       // ~22%
     } else if (t_h > 0.01f) {
-        bg = detail::fade(th.fill, t_h);
+        bg = detail::fade(th.fill, t_h * (1.0f - t_on));
     }
     if (bg.a > 0) fill_rect_s(box, bg, rad, 0.35f);
     if (st.border_width > 0.0f) stroke_rect(box, th.separator, rad, st.border_width);
@@ -13298,6 +13345,7 @@ bool Ui::popover(const std::string& label, bool* open, const Rect& box,
     if (detail::is_focused(impl, id)) detail::paint_focus_ring(*this, box, rad, th.focus_ring);
 
     if (in.clicked) { *open = !*open; repaint(); }
+    if (st.disabled && *open) { *open = false; repaint(); }
     if (!*open) return false;
 
     // 面板：内容尺寸 + 内边距；下方放不下就翻到上方。内边距 20 ——
@@ -13433,11 +13481,11 @@ void Ui::color_picker(Color* value, bool* open, const Rect& box,
 // 它只是"看"的，抢了点击反而会挡住下面的控件。
 void Ui::hover_card(const Rect& anchor, Vec2 content,
                            const std::function<void(const Rect&)>& draw, const Style& st) {
-    if (!draw || content.x <= 0.0f || content.y <= 0.0f) return;
+    if (!draw || st.disabled || content.x <= 0.0f || content.y <= 0.0f) return;
     const Input& kin = impl->input;
     impl->hover_region(anchor);       // 同上：锚点不是 interact 控件
     if (!anchor.contains(kin.mouse.x, kin.mouse.y)) return;
-    if (impl->gate_blocked_pointer()) return;
+    if (impl->gate_blocked_pointer() || impl->clip_excludes(kin.mouse.x, kin.mouse.y)) return;
 
     // 和 popover 同一套面板：r12、只有投影（悬停卡片是"轻气泡"，不是卡片）
     const float rad = st.radius >= 0.0f ? st.radius : 12.0f;
@@ -13708,6 +13756,7 @@ bool Ui::combobox(const std::vector<std::string>& items, int* index,
     const float item_h = std::max(fs + 10.0f, 24.0f);
 
     bool open = impl->flags[id] > 0.5f;
+    bool opened_now = false;
     std::string& query = impl->strings[id];
 
     detail::Interact in = detail::interact(impl, id, box, !st.disabled);
@@ -13724,6 +13773,7 @@ bool Ui::combobox(const std::vector<std::string>& items, int* index,
         open = !open;
         impl->flags[id] = open ? 1.0f : 0.0f;
         if (open) {
+            opened_now = true;
             query.clear();
             impl->flags[id * 131u + 1u] = float(std::max(*index, 0));
             detail::grab_focus(impl, search_id);
@@ -13814,6 +13864,7 @@ bool Ui::combobox(const std::vector<std::string>& items, int* index,
     float& hi_f = impl->flags[id * 131u + 1u];
     int hi = detail::clampi(int(hi_f + 0.5f), 0, std::max(0, int(vis.size()) - 1));
     if (query_changed) hi = 0;
+    if (query_changed) impl->focus_by_mouse = false;
     const auto item_id = [this, id](int source) {
         return impl->widget_id("cb_item", Rect(), 0, id + uint64_t(source) + 1u);
     };
@@ -13835,8 +13886,10 @@ bool Ui::combobox(const std::vector<std::string>& items, int* index,
             if (child_focused && !vis.empty()) detail::grab_focus(impl, item_id(vis[size_t(hi)]));
             repaint();
         }
-        if (kin.key_pressed[KEY_ENTER] && !in.clicked && !vis.empty()) {
+        if (navigate_list) impl->focus_by_mouse = false;
+        if (kin.key_pressed[KEY_ENTER] && !impl->activation_taken && !in.clicked && !vis.empty()) {
             *index = vis[size_t(hi)];
+            impl->activation_taken = true;
             picked = true;
             close = true;
         }
@@ -13855,7 +13908,7 @@ bool Ui::combobox(const std::vector<std::string>& items, int* index,
     float& first_f = impl->flags[id * 131u + 2u];
     const int max_first = std::max(0, int(vis.size()) - rows);
     int first = detail::clampi(int(first_f), 0, max_first);
-    if (rows > 0 && (query_changed || navigate_list || in.clicked))
+    if (rows > 0 && (query_changed || navigate_list || opened_now))
         first = detail::clampi(first, std::max(0, hi - rows + 1), std::min(hi, max_first));
     if (rows == 0) first = 0;
     if (list.contains(impl->input.mouse) && !impl->gate_blocked(Impl::Z_FRAME_END, impl->input.mouse.x, impl->input.mouse.y)
@@ -13863,8 +13916,13 @@ bool Ui::combobox(const std::vector<std::string>& items, int* index,
         first = detail::clampi(first - int(std::round(impl->input.wheel * 3.0f)), 0, max_first);
     first_f = float(first);
 
-    impl->gate_claim(box, z_first);
-    impl->gate_claim(list, Impl::Z_FRAME_END);
+    const bool pointer_navigation = !navigate_list && !query_changed
+        && (impl->input.mouse_delta.x != 0 || impl->input.mouse_delta.y != 0
+            || impl->input.pressed[0] || std::fabs(impl->input.wheel) > .001f);
+    if (pointer_navigation) impl->focus_by_mouse = true;
+    std::vector<uint8_t> row_hover(size_t(rows), 0);
+    std::vector<uint64_t> row_ids;
+    row_ids.reserve(size_t(rows));
 
     // ---- 逐项交互（帧内），绘制另算 ----
     // 交互确实发生在帧内，但这些项视觉上属于帧末弹层。临时把序号抬到帧末区：
@@ -13884,21 +13942,41 @@ bool Ui::combobox(const std::vector<std::string>& items, int* index,
     for (int r = 0; r < rows; ++r) {
         const Rect rr(list.x + 4.0f, sr.bottom() + 4.0f + item_h * float(r), list.w - 8.0f, item_h);
         const uint64_t iid = item_id(vis[size_t(first + r)]);
+        row_ids.push_back(iid);
+        if (opened_now) impl->anim[iid * 83u + 1u] = 0;
         detail::Interact ii = detail::interact(impl, iid, rr, true);
+        row_hover[size_t(r)] = uint8_t(ii.hovered);
         if (ii.hovered) {
             set_cursor(Cursor::Arrow);
-            if (impl->input.mouse_delta.x != 0 || impl->input.mouse_delta.y != 0 || impl->input.pressed[0]) hi = first + r;
+            if (pointer_navigation) {
+                hi = first + r;
+                // Keep search focus while hovering so typing continues to filter.
+                if (child_focused) { detail::grab_focus(impl, search_id); impl->focus_by_mouse = true; }
+            }
         }
         if (ii.clicked) chosen_now = vis[size_t(first + r)];
     }
     }
     hi_f = float(hi);
+    if (!impl->focus_by_mouse)
+        for (int r = 0; r < rows; ++r) row_hover[size_t(r)] = uint8_t(first + r == hi);
 
     if ((impl->input.pressed[0] || impl->input.pressed[1])
         && !list.contains(impl->input.mouse.x, impl->input.mouse.y)
         && !box.contains(impl->input.mouse.x, impl->input.mouse.y)) {
         close = true;
     }
+
+    if (chosen_now >= 0) { *index = chosen_now; picked = true; close = true; }
+    if (close) {
+        detail::grab_focus(impl, id);
+        impl->flags[id] = 0.0f;
+        query.clear();
+        repaint();
+        return picked;
+    }
+    impl->gate_claim(box, z_first);
+    impl->gate_claim(list, Impl::Z_FRAME_END);
 
     std::vector<std::string> visible_items;
     std::vector<int> visible_indices;
@@ -13910,7 +13988,8 @@ bool Ui::combobox(const std::vector<std::string>& items, int* index,
     // Frame callbacks own only the visible display snapshot.
     deferred([this, list, sr, item_h, fs, th_c = th,
               items_c = std::move(visible_items), vis_c = std::move(visible_indices),
-              query_c = query, hi_c = hi - first, sel_c = *index, rows, search_focused = detail::is_focused(impl, search_id),
+              hover_c = std::move(row_hover), ids_c = std::move(row_ids),
+              query_c = query, sel_c = *index, rows, search_focused = detail::is_focused(impl, search_id),
               caret = impl->caret, caret_visible = std::fmod(impl->caret_blink, 1.06f) < 0.62f]() {
         // 容器和 menu 是同一套：r10、Quaternary 投影、1px 分隔线
         const float lrad = 10.0f;
@@ -13946,11 +14025,12 @@ bool Ui::combobox(const std::vector<std::string>& items, int* index,
             const int ii = vis_c[size_t(r)];
             const Rect rr(list.x + 4.0f, sr.bottom() + 4.0f + item_h * float(r), list.w - 8.0f, item_h);
             const bool on  = (sel_c == ii);
-            const bool hot = (r == hi_c);
+            const float hover = detail::animate_value(impl, ids_c[size_t(r)] * 83u + 1u,
+                hover_c[size_t(r)] ? 1.0f : 0.0f, 20.0f);
             // 参考资料弹出菜单：高亮行是**强调色实心 + 白字**，不是 13% 的一层灰。
             // 当前值不靠底色，靠行首的对勾（所以所有行都留出 16px 的勾位）。
-            if (hot) fill_rect_s(rr, th_c.tint, 5.0f, 0.35f);
-            const Color fg = hot ? detail::on_color(th_c.tint) : th_c.label;
+            if (hover > .01f) fill_rect_s(rr, th_c.tint.scaled_alpha(hover), 5.0f, 0.35f);
+            const Color fg = th_c.label.mix(detail::on_color(th_c.tint), hover);
             if (on) {
                 system_icon(SystemIcon::Check, Rect::centered(rr.x + 10.f, rr.cy(), 12, 12), fg);
             }
@@ -13974,13 +14054,6 @@ bool Ui::combobox(const std::vector<std::string>& items, int* index,
         pop_clip();
     });
 
-    if (chosen_now >= 0) { *index = chosen_now; picked = true; close = true; }
-    if (close) {
-        if (detail::is_focused(impl, search_id)) detail::drop_focus(impl);
-        impl->flags[id] = 0.0f;
-        query.clear();
-        repaint();
-    }
     return picked;
 }
 
@@ -14067,7 +14140,7 @@ inline ScrollbarGeom scrollbar_geom(const Rect& box, float offset, float max_off
     ScrollbarGeom g;
     g.track = Rect(box.right() - 15.0f, box.y, 15.0f, box.h);
     const float mo = std::max(max_offset, 0.0f);
-    const float thumb_h = std::max(28.0f, box.h * (box.h / (box.h + mo)));
+    const float thumb_h = std::min(box.h, std::max(28.0f, box.h * (box.h / (box.h + mo))));
     const float t = mo > 0.0f ? clampf(offset / mo, 0.0f, 1.0f) : 0.0f;
     g.thumb = Rect(box.right() - 9.5f, box.y + (box.h - thumb_h) * t, 7.0f, thumb_h);
     g.travel = std::max(box.h - thumb_h, 0.0f);
@@ -14096,15 +14169,21 @@ inline float scrollbar_alpha(Ui::Impl* ui, uint64_t id, bool hot, bool moved) {
 inline bool scrollbar_interact(Ui::Impl* ui, uint64_t id, const Rect& box, float max_offset, float& offset) {
     const ScrollbarGeom g = scrollbar_geom(box, offset, max_offset);
     const Input& kin = ui->input;
-    const bool on_track = g.track.contains(kin.mouse.x, kin.mouse.y);
-    ui->hover_region(g.track);        // 悬停要变亮，时钟靠帧推进
-    if (ui->gate_blocked_pointer()) return on_track;   // 浮层打开时不许动下层滚动条
-
     const uint64_t sid = scrollbar_slot(id, "scrollgrab");
+    const bool clipped_out = ui->clip_logic_on && g.track.intersect(ui->clip_logic_cur).empty();
+    if (ui->gate_blocked_pointer() || clipped_out) {
+        if (ui->active == sid && ui->active_scope_id == ui->state_scope_id) ui->active = 0;
+        return false;
+    }
+    const bool on_track = g.track.contains(kin.mouse.x, kin.mouse.y)
+        && !ui->clip_excludes(kin.mouse.x, kin.mouse.y);
+    ui->hover_region(g.track);        // 悬停要变亮，时钟靠帧推进
+
     float& grab = ui->flags[sid];       // 按下时鼠标在滑块内的相对位置
     const float travel = std::max(g.travel, 1.0f);
 
-    if (kin.pressed[0] && on_track) {
+    if (kin.pressed[0] && on_track && !ui->press_taken && ui->active == 0) {
+        ui->press_taken = true;
         ui->active = sid;
         ui->active_scope_id = ui->state_scope_id;
         if (g.thumb.contains(kin.mouse.x, kin.mouse.y)) {

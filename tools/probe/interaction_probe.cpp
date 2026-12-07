@@ -511,6 +511,10 @@ static void test_tabs() {
     check(idx == 2, "溢出页签可向后翻到末项");
     d.idle(overflow);
     check(closed == -1, "翻页不会误关闭页签");
+    const auto tabs_base = ui.impl->widget_id("tabs", narrow, 0, style.identity);
+    const auto last_tab = ui.impl->widget_id("tab", {}, 0, aino::detail::hash_combine(tabs_base, 3));
+    check(ui.impl->anim.peek(last_tab * 47u + 1u) != nullptr,
+          "overflow tab animation identity is derived from the parent and item, not its scrolled position");
     ui.set_theme(aino::Theme::dark());
     d.idle(overflow);
     d.click(93, narrow.cy(), overflow);

@@ -32,6 +32,10 @@ aino 以原生桌面体验和低空闲开销为目标。核心库集中在 `aino
   </tr>
 </table>
 
+菜单与右键操作（Windows 实际客户区）：
+
+<img src="screenshots/gallery-menu.png" alt="菜单与右键操作" width="760">
+
 Linux 原生 Wayland 组件画廊（实际 CPU 内容画布）：
 
 <img src="screenshots/wayland-gallery.png" alt="原生 Wayland 中文组件画廊" width="760">

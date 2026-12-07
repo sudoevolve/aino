@@ -11,6 +11,7 @@
 - Keyboard activation is independent of pointer position and is consumed once per frame, so Enter opening a popup cannot also activate a child action.
 - Opening a popup moves focus into its content. Tab traversal filters targets against the current popup geometry after deferred content is submitted; closing the popup restores its previous focus.
 - Menu lists use Up/Down, Enter/Space, and Escape. Menubars also use Left/Right to change menus. Shift+F10 opens a context menu for the focused control inside its activation area.
+- Popup focus ownership is separate from pointer highlighting. Mouse opening does not highlight the first row by default; keyboard navigation chooses its candidate, and subsequent pointer movement takes over the highlight. Closing preserves the return focus's input modality.
 
 ## Optional semantic tree
 

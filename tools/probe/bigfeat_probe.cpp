@@ -393,6 +393,14 @@ static void test_anim() {
     std::snprintf(d, sizeof(d), "(转向时 %.3f → %.3f)", double(mid), double(cont));
     check(cont > mid && cont - mid <= 13.0f, "目标中途改变时从当前显示值续跑（不跳）", d);
 
+    ui.tween(510, 0, .15f, aino::easing::linear);
+    ui.tween_color(511, aino::Color::black(), .15f, aino::easing::linear);
+    ui.impl->dt = .25f;
+    const float woke = ui.tween(510, 1, .15f, aino::easing::linear);
+    const auto woke_color = ui.tween_color(511, aino::Color::white(), .15f, aino::easing::linear);
+    check(woke > 0 && woke < .5f && woke_color.r > 0 && woke_color.r < 128,
+          "retargeting scalar/color tween after idle preserves its starting transition");
+
     // 到达目标后不再要帧 —— 空闲 0% CPU 的前提
     {
         int frames = 0;
