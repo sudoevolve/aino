@@ -22254,6 +22254,9 @@ void Window::render() {
     uint8_t* base = o->canvas.px;
     if (content_render) {
         detail::android_feed_input(s);
+        // Release still participates in click hit-testing. One subsequent content
+        // frame clears touch hover even for passive, non-animated hover visuals.
+        const bool clear_touch_hover = o->ui.impl->input.released[0] && !o->ui.impl->input.down[0];
         o->need_frame = false;
         detail::ScopeExit frame_cleanup([o] {
             if (o->ui.impl->frame_open) { o->ui.impl->abort_frame(); o->need_frame = true; }
@@ -22265,6 +22268,7 @@ void Window::render() {
         ui.begin_frame(float(o->canvas.w) / o->scale, float(o->canvas.h) / o->scale, dt, o->scale);
         if (o->frame_cb_ptr) o->frame_cb_ptr();
         ui.end_frame();
+        if (clear_touch_hover) ui.repaint();
         if (s->profile) profile_ui = profile_now()-ui_started;
         // 帧末软键盘对账（只在内容帧做）：本帧 ime_pos 没触发 = 输入框失焦
         // → 收键盘。快速动画帧不绘制 UI、ime_owner 恒为 false，若在这里

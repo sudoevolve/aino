@@ -44,6 +44,8 @@ int main() {
     android_touch_end(&state,false,400);
     android_feed_input(&state);
     check(in.released[0] && in.pointer_hover,"ordinary tap still releases");
+    android_feed_input(&state);
+    check(!in.pointer_hover && !owner.ui.hovered({0,0,1200,848}),"ordinary tap clears hover on the following frame");
     android_touch_begin(&state,500,400);
     android_touch_move(&state,800,410);
     android_feed_input(&state);
