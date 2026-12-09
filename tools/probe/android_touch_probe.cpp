@@ -23,6 +23,15 @@ int main() {
     check(owner.anim_budget_us == 20000 && owner.move_budget_us == 40000, "explicit frame limits survive display changes");
     android_refresh_changed(0, &state);
     check(owner.anim_budget_us == 20000, "invalid refresh period ignored");
+    for (float hz : {60.f, 90.f, 120.f, 144.f, 240.f}) {
+        state.ime_inset = 0; state.ime_inset_position = 0;
+        for (int target : {600, 125, 0}) {
+            state.ime_inset_target = target;
+            for (int i = 0; i < int(hz * 2); ++i) android_advance_inset(&state, 1.f / hz);
+            check(state.ime_inset == target && !state.ime_anim_pending,
+                  "keyboard inset converges and stops scheduling at every refresh rate");
+        }
+    }
     android_touch_begin(&state,500,1800);
     android_feed_input(&state);
     auto& in = owner.ui.impl->input;

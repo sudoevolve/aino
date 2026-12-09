@@ -56,7 +56,7 @@ def main():
     screenshot("list-end")
     adb("shell", "input", "tap", "299", "83")
     screenshot("about-light")
-    adb("shell", "input", "tap", "415", "731")
+    adb("shell", "input", "tap", "415", "619")
     screenshot("about-dark")
     adb("shell", "input", "tap", "74", "83")
     screenshot("controls-dark")
@@ -64,11 +64,15 @@ def main():
     # Settle control animations, then check that the actual native render loop
     # stops submitting frames. This is an idle check, not a device FPS benchmark.
     time.sleep(3)
-    adb("logcat", "-c")
+    before = adb("logcat", "-d", "--pid=" + pid, "-s", "aino-perf:I", "*:S")
+    last_frame = max(map(int, re.findall(r"frame=(\d+)", before)), default=0)
+    if not last_frame:
+        raise RuntimeError("No native render profiling evidence")
     time.sleep(3)
     idle_log = adb("logcat", "-d", "--pid=" + pid, "-s", "aino-perf:I", "*:S")
     (OUT / "idle-log.txt").write_text(idle_log, encoding="utf-8")
-    if "frame=" in idle_log:
+    after_frame = max(map(int, re.findall(r"frame=(\d+)", idle_log)), default=0)
+    if after_frame != last_frame:
         raise RuntimeError("Idle Gallery continued rendering frames")
     meminfo = adb("shell", "dumpsys", "meminfo", PACKAGE)
     (OUT / "meminfo.txt").write_text(meminfo, encoding="utf-8")
@@ -102,4 +106,7 @@ if __name__ == "__main__":
     try:
         main()
     finally:
+        OUT.mkdir(parents=True, exist_ok=True)
+        diagnostic = subprocess.run(["adb", "logcat", "-d"], capture_output=True)
+        (OUT / "device-log.txt").write_bytes(diagnostic.stdout)
         subprocess.run(["adb", "shell", "setprop", "debug.aino.profile", "0"], check=False)

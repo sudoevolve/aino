@@ -22450,6 +22450,7 @@ struct AndroidState {
     // Java 侧 insets 推来的目标值。动画期间界面向目标平滑逼近 —— 键盘弹收
     // 的视觉跟随由此实现；动画帧复用上一帧内容做平移，不做全量重绘。
     int  ime_inset = 0;
+    float ime_inset_position = 0;
     int  ime_inset_target = 0;
     bool inset_pending = false;         // poll 时发现目标变了
     bool ime_anim_pending = false;      // 键盘高度收敛未完成，还需排帧
@@ -22513,6 +22514,17 @@ inline void android_watch_refresh(AndroidState* s) {
     if (!s->choreographer) return;
     s->unregister_refresh = unsubscribe;
     subscribe(s->choreographer, android_refresh_changed, s);
+}
+
+inline void android_advance_inset(AndroidState* s, float dt) {
+    const float target = float(s->ime_inset_target);
+    s->ime_inset_position += (target - s->ime_inset_position) * std::min(1.f, dt * 12.f);
+    if (std::fabs(target - s->ime_inset_position) <= 3.f)
+        s->ime_inset_position = target;
+    // Keep the fractional remainder between frames. Rounding each step to int
+    // can stop 4+ pixels short forever at 120/144 Hz and keep the CPU awake.
+    s->ime_inset = int(std::lround(s->ime_inset_position));
+    s->ime_anim_pending = s->ime_inset_position != target;
 }
 
 // 通过 Java 侧 AinoImeView 的 showIme/hideIme 弹收软键盘（带 InputConnection
@@ -23396,18 +23408,7 @@ void Window::render() {
     // 键盘高度向目标值做指数收敛（~300ms，与键盘动画同速）。Java 侧 insets
     // 只给目标，中间帧由这里自排：动画永远收敛到目标，不会残留半截状态；
     // 期间自行排帧（need_frame），动画结束自然回到空闲 0% CPU。
-    {
-        const int target = s->ime_inset_target;
-        if (s->ime_inset != target) {
-            const float k = std::min(1.0f, dt * 12.0f);
-            s->ime_inset = int(std::lround(float(s->ime_inset)
-                + float(target - s->ime_inset) * k));
-            if (std::abs(target - s->ime_inset) <= 3) s->ime_inset = target;
-            s->ime_anim_pending = s->ime_inset != target;   // 未收敛 → 再排一帧
-        } else {
-            s->ime_anim_pending = false;
-        }
-    }
+    detail::android_advance_inset(s, dt);
 
     ANativeWindow_Buffer buffer;
     const uint64_t lock_started = s->profile ? profile_now() : 0;
@@ -23430,12 +23431,14 @@ void Window::render() {
             const uint64_t ended = profile_now();
             const auto* p = o->ui.impl;
             __android_log_print(ANDROID_LOG_INFO,"aino-perf",
-                "frame=%llu size=%dx%d full=%d total_us=%llu lock_us=%llu ui_us=%llu copy_us=%llu post_us=%llu image_us=%llu blur_us=%llu fill_us=%llu text_us=%llu shadow_us=%llu",
+                "frame=%llu size=%dx%d full=%d total_us=%llu lock_us=%llu ui_us=%llu copy_us=%llu post_us=%llu image_us=%llu blur_us=%llu fill_us=%llu text_us=%llu shadow_us=%llu need=%d repaint=%d anim=%d timer=%d inset=%d/%d inset_anim=%d",
                 (unsigned long long)++s->profile_frame,o->canvas.w,o->canvas.h,int(profile_content),
                 (unsigned long long)(ended-profile_start),(unsigned long long)profile_lock,
                 (unsigned long long)profile_ui,(unsigned long long)profile_copy,(unsigned long long)(ended-post_started),
                 (unsigned long long)p->pf_image_us,(unsigned long long)p->pf_blur_us,
-                (unsigned long long)p->pf_fill_us,(unsigned long long)p->pf_text_us,(unsigned long long)p->pf_shadow_us);
+                (unsigned long long)p->pf_fill_us,(unsigned long long)p->pf_text_us,(unsigned long long)p->pf_shadow_us,
+                int(o->need_frame),int(o->self_repaint),int(o->ui.animating()),p->repaint_timeout_ms(),
+                s->ime_inset,s->ime_inset_target,int(s->ime_anim_pending));
         }
     });
 
