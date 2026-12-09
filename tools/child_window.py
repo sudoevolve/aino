@@ -15,7 +15,7 @@ ROOT = os.path.dirname(HERE)
 sys.path.insert(0, HERE)
 
 import verify_render as vr                                   # noqa: E402
-from verify_gallery import Shot, save_png, client_scale      # noqa: E402
+from verify_gallery import Shot, save_png, client_scale, NAV_W, TITLE_H  # noqa: E402
 
 user32 = ctypes.windll.user32
 TIMEOUT_MS = 600          # 修复前实测打满 1500ms（默认值），正常是 0~2ms
@@ -96,11 +96,17 @@ def main():
         if not card:
             print("[FAIL] 空状态布局未找到")
             return 1
-        # 清单记录内容坐标；固定工具栏高 60，内容水平内边距 26。
+        # Layout report coordinates are relative to the centered content column.
+        # Use the current header/column geometry, not the former 60px toolbar.
         x, y, width = map(float, card.groups())
+        logical_width = 1180.0
+        content_width = min(820.0, logical_width - NAV_W - 56.0)
+        content_x = NAV_W + (logical_width - NAV_W - content_width) / 2
+        body_y = TITLE_H + y + 46.0
+        button_x, button_y = content_x + x + width / 2, body_y + 146.0
         scale = client_scale(hwnd)
         time.sleep(0.5)
-        vr.click_logical(hwnd, 278 + x + width / 2, 60 + y + 48 + 146, scale)
+        vr.click_logical(hwnd, button_x, button_y, scale)
 
         # 等子窗口真的出现（最多 6 秒）
         kids = []
@@ -128,6 +134,7 @@ def main():
             if want_shot:
                 sc = client_scale(h2) * 1180 / 460
                 s = Shot(h2, sc)
+                os.makedirs(os.path.join(ROOT, "build", "shots"), exist_ok=True)
                 save_png(s.raw, s.w, s.h, os.path.join(ROOT, "build", "shots",
                                                        "child-window.png"))
                 print("子窗口「%s」%.0f ms，截图 build/shots/child-window.png"
@@ -156,13 +163,13 @@ def main():
             return 1
         time.sleep(0.3)
         after = Shot(hwnd, scale)
-        changed = before.diff(after, 278 + x, 60 + y + 90,
-                              278 + x + width, 60 + y + 160)
+        changed = before.diff(after, content_x + x, body_y + 50,
+                              content_x + x + width, body_y + 112)
         if not changed:
             print("[FAIL] 创建素材后主窗口未更新")
             return 1
         print("[ ok ] 点击打开子窗口，创建后主窗口更新")
-        vr.click_logical(hwnd, 278 + x + width / 2, 60 + y + 48 + 146, scale)
+        vr.click_logical(hwnd, button_x, button_y, scale)
         for _ in range(40):
             reopened = [w for w in windows_of(p.pid) if w[0] != hwnd]
             if reopened:
