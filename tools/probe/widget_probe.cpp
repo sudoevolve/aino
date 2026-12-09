@@ -249,14 +249,7 @@ static void test_sidebar_and_overlay_keyboard() {
         d.key(aino::KEY_TAB, draw);
         d.key(aino::KEY_ENTER, draw);
         check(selected == -1, "Opening Enter does not also activate the first menu action");
-        const float row_h = std::max(trigger.h, 24.0f);
-        const float list_w = std::max(trigger.w,
-            std::max(h.ui.text_width(items[0], h.ui.theme().font_size, 500),
-                     std::max(h.ui.text_width(items[1], h.ui.theme().font_size, 500),
-                              h.ui.text_width(items[2], h.ui.theme().font_size, 500))) + 34.0f);
-        const Rect second(trigger.x + 4.0f, trigger.bottom() + 8.0f + row_h, list_w - 8.0f, row_h);
-        const uint64_t second_id = aino::detail::make_id("menu_item", second,
-            aino::detail::make_id("menu", trigger) + 1u);
+        const uint64_t second_id = aino::detail::popup_item_id(aino::detail::make_id("menu", trigger), 1);
         d.key(aino::KEY_DOWN, draw);
         check(h.ui.focused_id() == reinterpret_cast<void*>(uintptr_t(second_id)),
               "Arrow Down moves menu focus to the next item");
@@ -379,6 +372,19 @@ static void test_grapheme_boundaries() {
           "previous boundary skips the entire regional-indicator pair");
     check(aino::utf8_next_grapheme(text, 0) == 2,
           "next boundary skips base letter and combining mark");
+    for (const std::string& lines : {std::string(), std::string("a\r\nb\n\n") + text,
+                                     text + "\n\xcc\x81"
+                                            "x",
+                                     std::string("\n\r\n")}) {
+        const aino::detail::GraphemeMap reference(lines);
+        for (int cp = -2; cp <= aino::utf8_count(lines) + 2; ++cp) {
+            check(aino::utf8_snap_grapheme(lines, cp) == reference.snap_codepoint(cp) &&
+                      aino::utf8_snap_grapheme(lines, cp, true) == reference.snap_codepoint(cp, true) &&
+                      aino::utf8_previous_grapheme(lines, cp) == reference.previous_codepoint(cp) &&
+                      aino::utf8_next_grapheme(lines, cp) == reference.next_codepoint(cp),
+                  "line-local grapheme mapping preserves full-map boundaries including CRLF and clamping");
+        }
+    }
 }
 
 // ---------------------------------------------------------------- 1. Toggle
@@ -521,6 +527,15 @@ static void test_otp() {
     d.type("4567890", draw);
     check(v.size() == 6, "超过格数被截断", "size=" + std::to_string(v.size()));
     check(v == "124567", "内容按顺序填入、多的丢掉", "v=" + v);
+    v.clear();
+    d.idle(draw);
+    ui.impl->get_clipboard_async = [](std::function<void(std::string)> callback) { callback("12a345678"); };
+    ui.begin_frame(360, 200, .016f, 1);
+    ui.impl->input.key_pressed['V'] = true;
+    ui.impl->input.key_ctrl['V'] = true;
+    draw(); ui.end_frame();
+    d.idle(draw);
+    check(v == "123456", "OTP clipboard paste filters digits and respects its length");
 }
 
 // ---------------------------------------------------------------- 6. Field
@@ -646,6 +661,11 @@ static void test_calendar() {
     d.click(prev_r.cx(), prev_r.cy(), draw);
     check(y == 2025 && m == 12, "1 月往前翻 → 上一年 12 月",
           std::to_string(y) + "-" + std::to_string(m));
+    const int old_y = y, old_m = m, old_day = day;
+    auto disabled = [&] { ui.calendar(&y, &m, &day, box, aino::Style().off()); };
+    d.click(next_r.cx(), next_r.cy(), disabled);
+    d.click(gx, gy, disabled);
+    check(y == old_y && m == old_m && day == old_day, "disabled calendar ignores navigation and date clicks");
 }
 
 // ---------------------------------------------------------------- 10. Popover
@@ -976,6 +996,16 @@ static void test_hover_card() {
     d.move(350.0f, 260.0f, draw);
     d.idle(draw);
     check(drawn == before, "鼠标移开 → 不再画");
+    auto clipped = [&] {
+        ui.push_clip({0, 0, 20, 20});
+        ui.hover_card(anchor, {120, 60}, [&](const Rect&) { ++drawn; });
+        ui.pop_clip();
+    };
+    d.move(anchor.cx(), anchor.cy(), clipped);
+    check(drawn == before, "clipped anchor cannot open a hover card");
+    auto disabled = [&] { ui.hover_card(anchor, {120, 60}, [&](const Rect&) { ++drawn; }, aino::Style().off()); };
+    d.idle(disabled);
+    check(drawn == before, "disabled hover card cannot call its content renderer");
 }
 
 // ---------------------------------------------------------------- 16. 不越界
@@ -1019,6 +1049,59 @@ static void test_no_overflow() {
     outside_clean("empty_state 不越界");
 }
 
+static void test_combobox_unicode_and_viewport() {
+    Surface s(440, 340);
+    Harness h(&s);
+    Driver d{h.ui, 440, 340};
+    auto& ui = h.ui;
+    const Rect box(20, 20, 240, 36);
+    int selected = -1;
+    std::vector<std::string> items;
+    for (int i = 0; i < 40; ++i) items.push_back("value " + std::to_string(i));
+    auto draw = [&] { ui.combobox(items, &selected, box); };
+    d.click(70, 35, draw);
+    for (int i = 0; i < 39; ++i) d.key(aino::KEY_DOWN, draw);
+    const uint64_t id = ui.impl->widget_id("combobox", box);
+    check(ui.impl->flags[id * 131u + 2u] > 0, "combobox scrolls beyond the seventh row");
+    d.key(aino::KEY_ENTER, draw);
+    check(selected == 39, "combobox last visible keyboard choice retains the source index");
+    d.click(70, 35, draw);
+    d.type("a\xCC\x81" "b", draw);
+    const float after_cluster = 44 + ui.text_width("a\xCC\x81", ui.theme().font_size, 400);
+    d.click(after_cluster, 75, draw);
+    d.type("X", draw);
+    check(ui.impl->strings[id] == "a\xCC\x81" "Xb", "combobox mouse caret converts codepoints to grapheme units");
+    d.key(aino::KEY_ESC, draw);
+    check(!ui.impl->gate_next && ui.impl->defer.empty(), "combobox dismissal leaves no stale popup gate or draw callback");
+}
+
+static void test_popup_modality_and_disabled_popover() {
+    Surface s(420, 300);
+    Harness h(&s);
+    Driver d{h.ui, 420, 300};
+    auto& ui = h.ui;
+    const Rect box(20, 20, 180, 32);
+    auto bar = [&] { ui.menubar({"File", "Edit"}, {{"one", "two"}, {"copy", "paste"}}, box); };
+    d.click(45, 35, bar);
+    d.click(45, 35, bar);
+    d.move(350, 250, bar);
+    for (int i = 0; i < 60; ++i) d.idle(bar);
+    const auto bar_id = ui.impl->widget_id("menubar", box);
+    check(ui.impl->anim[bar_id * 97u] == 0, "closed menubar has no stuck mouse-focus highlight");
+
+    bool open = true;
+    int calls = 0;
+    auto popover = [&] { ui.popover("Details", &open, box, {100, 60}, [&](const Rect&) { ++calls; }, aino::Style().off()); };
+    d.idle(popover);
+    check(!open && calls == 0 && !ui.impl->gate_next, "disabling an open popover closes its interaction and callback");
+
+    auto context = [&] { ui.context_menu({0, 0, 420, 300}, {"one", "two", "three"}, nullptr); };
+    d.right_click(250, 255, context);
+    const auto menu_bounds = ui.impl->gate_next_allow[ui.impl->gate_next_allow_n - 1];
+    check(menu_bounds.bottom() < 255 && menu_bounds.h == 80,
+          "short context menu opens fully above instead of collapsing to one row below");
+}
+
 int main() {
     std::printf("== 复合组件行为断言 ==\n");
     test_toggle();
@@ -1044,6 +1127,8 @@ int main() {
     test_sidebar_and_overlay_keyboard();
     test_grapheme_boundaries();
     test_textarea_tab_navigation();
+    test_combobox_unicode_and_viewport();
+    test_popup_modality_and_disabled_popover();
     std::printf("=== 通过 %d 项，失败 %d 项 ===\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

@@ -797,13 +797,15 @@ int main() {
         disabled = true;
         component.click(94, 198, draw);
         component.click(320, 83, draw);
-        expect(equal(color, Color(255, 40, 60, 96)) && changes == 1 && open,
-               "disabled color_picker cannot change its color or activate Done");
+        expect(equal(color, Color(255, 40, 60, 96)) && changes == 1 && !open && !component.ui.impl->gate_next,
+               "disabled color_picker closes its popover without changing color or invoking callbacks");
+        const bool was_open = open;
         component.frame([&] {
             component.ui.color_picker(nullptr, &open, {40, 20, 184, 24});
             component.ui.color_picker(&color, nullptr, {40, 20, 184, 24});
         });
-        expect(changes == 1 && open, "null color_picker bindings are ignored");
+        expect(changes == 1 && open == was_open && equal(color, Color(255, 40, 60, 96)),
+               "null color_picker bindings preserve state and are ignored");
     }
     app.pending_anchor = 6;
     f.frame(full);

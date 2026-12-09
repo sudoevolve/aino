@@ -61,6 +61,56 @@ int main() {
 #endif
 #if defined(AINO_PLATFORM_X11)
     {
+        // A cancelled request's notify and INCR chunks must not complete its successor.
+        auto* receiver = static_cast<aino::detail::X11State*>(window.impl->native);
+        aino::detail::x11_clipboard_atoms(receiver);
+        if (!aino::detail::x11_begin_clipboard_receive(receiver)) return 8;
+        const auto old_requestor = receiver->clipboard_requestor;
+        if (!aino::detail::x11_begin_clipboard_receive(receiver)) return 8;
+        XEvent late{};
+        late.xselection.type = SelectionNotify;
+        late.xselection.requestor = old_requestor;
+        late.xselection.selection = receiver->clipboard_selection;
+        late.xselection.target = receiver->clipboard_utf8;
+        late.xselection.property = receiver->clipboard_property;
+        if (receiver->clipboard_requestor == old_requestor || aino::detail::x11_clipboard_event(receiver, late)
+            || receiver->clipboard_done || !receiver->clipboard_received.empty()) return 8;
+        receiver->clipboard_incr = true;
+        late = XEvent{};
+        late.xproperty.type = PropertyNotify;
+        late.xproperty.window = old_requestor;
+        late.xproperty.atom = receiver->clipboard_property;
+        late.xproperty.state = PropertyNewValue;
+        if (aino::detail::x11_clipboard_event(receiver, late) || receiver->clipboard_done) return 8;
+        receiver->clipboard_incr = false;
+        const unsigned char current[] = "new request";
+        XChangeProperty(receiver->dpy, receiver->clipboard_requestor, receiver->clipboard_property,
+            receiver->clipboard_utf8, 8, PropModeReplace, current, sizeof(current) - 1);
+        XEvent reply{};
+        reply.xselection.type = SelectionNotify;
+        reply.xselection.requestor = receiver->clipboard_requestor;
+        reply.xselection.selection = receiver->clipboard_selection;
+        reply.xselection.target = receiver->clipboard_utf8;
+        reply.xselection.property = receiver->clipboard_property;
+        if (!aino::detail::x11_clipboard_event(receiver, reply) || !receiver->clipboard_ok
+            || !receiver->clipboard_done || receiver->clipboard_received != "new request") return 8;
+        aino::detail::x11_end_clipboard_receive(receiver);
+        // Detectable repeat: one first press plus two repeated KeyPress events.
+        auto* saved_ic = receiver->ic;
+        receiver->ic = nullptr;
+        XEvent key{};
+        key.xkey.type = KeyPress; key.xkey.display = receiver->dpy; key.xkey.window = receiver->win;
+        key.xkey.root = DefaultRootWindow(receiver->dpy); key.xkey.same_screen = True;
+        key.xkey.keycode = XKeysymToKeycode(receiver->dpy, XK_Left);
+        receiver->key_down[aino::KEY_LEFT] = false;
+        receiver->key_pressed[aino::KEY_LEFT] = false; receiver->key_repeat[aino::KEY_LEFT] = 0;
+        for (int i = 0; i < 3; ++i) aino::detail::x11_handle(receiver, key);
+        receiver->ic = saved_ic;
+        if (!receiver->key_pressed[aino::KEY_LEFT] || receiver->key_repeat[aino::KEY_LEFT] != 2) return 8;
+        receiver->key_down[aino::KEY_LEFT] = receiver->key_pressed[aino::KEY_LEFT] = false;
+        receiver->key_repeat[aino::KEY_LEFT] = 0;
+    }
+    {
         aino::Window owner(aino::WindowConfig{160, 100, "clipboard owner"});
         aino::Window reader(aino::WindowConfig{160, 100, "clipboard reader"});
         if (!owner.ok() || !reader.ok() || !owner.try_set_clipboard("async UTF-8 \xE4\xB8\xAD")) return 8;

@@ -11,6 +11,7 @@
 - Keyboard activation is independent of pointer position and is consumed once per frame, so Enter opening a popup cannot also activate a child action.
 - Opening a popup moves focus into its content. Tab traversal filters targets against the current popup geometry after deferred content is submitted; closing the popup restores its previous focus.
 - Menu lists use Up/Down, Enter/Space, and Escape. Menubars also use Left/Right to change menus. Shift+F10 opens a context menu for the focused control inside its activation area.
+- Popup focus ownership is separate from pointer highlighting. Mouse opening does not highlight the first row by default; keyboard navigation chooses its candidate, and subsequent pointer movement takes over the highlight. Closing preserves the return focus's input modality.
 
 ## Optional semantic tree
 
@@ -20,4 +21,4 @@ Core widget semantics should remain platform-neutral and dependency-free. Window
 
 ## Text editing units
 
-Editable text uses extended grapheme clusters as the unit for caret movement, selection, deletion, and clipboard slicing; the implementation stores valid codepoint-boundary offsets so existing layout backends can keep measuring text. The built-in dependency-free segmenter covers common combining marks, variation selectors, emoji modifiers and ZWJ sequences, regional-indicator pairs, Hangul composition, and common virama joins. It does not claim full conformance to every version of the Unicode grapheme-break property tables. UTF-8 byte offsets and Unicode scalar values remain implementation details. Terminal cells retain terminal column width rules, while each cell preserves its full combining sequence. Text shaping, bidirectional visual navigation, and exact platform hit testing remain backend responsibilities and can be refined independently of the logical editing unit.
+Editable text uses extended grapheme clusters as the unit for caret movement, selection, deletion, and clipboard slicing; the implementation stores valid codepoint-boundary offsets so existing layout backends can keep measuring text. The built-in dependency-free segmenter covers common combining marks, variation selectors, emoji modifiers and ZWJ sequences, regional-indicator pairs, Hangul composition, and common virama joins. It does not claim full conformance to every version of the Unicode grapheme-break property tables. UTF-8 byte offsets and Unicode scalar values remain implementation details. Text shaping, bidirectional visual navigation, and exact platform hit testing remain backend responsibilities and can be refined independently of the logical editing unit.

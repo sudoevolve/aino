@@ -12,6 +12,17 @@ int main() {
     aino::detail::AndroidState state;
     state.owner = &owner; state.device_scale = owner.scale = 2.5f;
     using namespace aino::detail;
+    check(android_display_refresh(nullptr) == 60, "display query failure falls back to 60 Hz");
+    android_refresh_changed(8333333, &state);
+    check(owner.anim_budget_us == 8333 && owner.move_budget_us == 8333, "120 Hz display notification");
+    android_refresh_changed(6944444, &state);
+    check(owner.anim_budget_us == 6944 && owner.move_budget_us == 6944, "144 Hz display notification");
+    owner.anim_fps_explicit = owner.move_fps_explicit = true;
+    owner.anim_budget_us = 20000; owner.move_budget_us = 40000;
+    android_refresh_changed(16666667, &state);
+    check(owner.anim_budget_us == 20000 && owner.move_budget_us == 40000, "explicit frame limits survive display changes");
+    android_refresh_changed(0, &state);
+    check(owner.anim_budget_us == 20000, "invalid refresh period ignored");
     android_touch_begin(&state,500,1800);
     android_feed_input(&state);
     auto& in = owner.ui.impl->input;

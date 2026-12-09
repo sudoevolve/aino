@@ -44,8 +44,10 @@ void* ui.focused_id() const;       // 当前焦点是谁
 void  ui.set_focus(void* id);      // 强制移焦
 ```
 
-需要焦点的组件：`input` `textarea`（光标闪烁 + 键盘输入）。
-其它组件点击时也会 `grab_focus`（为了画焦点环），但不需要键盘。
+启用且可见的交互控件按提交顺序参与 Tab / Shift+Tab 遍历；Enter / Space 激活聚焦控件。
+`input` / `textarea` 保留编辑按键；slider 和分割器支持方向键、Home / End，Shift 调大步长。
+菜单支持上下方向、Home / End、PageUp / PageDown 和 Escape；长列表随焦点或滚轮移动视口。
+禁用控件不参与激活，拖动中禁用会取消捕获；系统无障碍桥接尚未实现。
 
 **点击空白会失焦**：`input`/`textarea` 会检测「按下位置不在自己身上」并主动 `drop_focus`。
 
@@ -236,8 +238,9 @@ Windows 输入框将组字串绘制在光标处，带下划线；组字期间隐
 真实输入法定位与闪烁检查为 `ime_real_check`、`ime_align_probe`、`ime_flicker_probe`。
 
 真实输入法探针会操作键盘与输入法，需要人工运行。定位时使用物理截图或被测进程自身坐标，
-不要混用未开启 DPI 感知的外部进程坐标。X11/macOS 当前没有内联组字串实现，
-应在目标环境验证系统输入法行为。
+不要混用未开启 DPI 感知的外部进程坐标。Cocoa 已有 marked text 与内联组字路径，
+Wayland 可选 text-input-v3；X11 使用 XIM 与系统预编辑路径。完整 surrounding-text、
+上下文替换和各输入法互通仍需在目标桌面验证，不能从 Windows 结果推断。
 
 ### 剪贴板
 

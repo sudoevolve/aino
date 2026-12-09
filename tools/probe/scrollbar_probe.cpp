@@ -84,6 +84,29 @@ static void frame(aino::Ui& ui, float mx, float my, bool down, bool pressed, boo
 
 int main() {
     Surface surf(260, 160);
+    {
+        const auto tiny = aino::detail::scrollbar_geom({0, 0, 100, 12}, 0, 300);
+        check(tiny.thumb.h <= 12 && tiny.thumb.y >= 0 && tiny.thumb.bottom() <= 12,
+              "tiny viewport keeps its scrollbar thumb inside its bounds");
+        Harness h(&surf);
+        auto& ui = h.ui;
+        float offset = 0;
+        ui.begin_frame(260, 160, .016f, 1);
+        ui.impl->input.mouse = {kBox.right() - 4, kBox.bottom() - 5};
+        ui.impl->input.pressed[0] = ui.impl->input.down[0] = true;
+        aino::detail::interact(ui.impl, 990, kBox, true);
+        aino::detail::scrollbar_interact(ui.impl, 991, kBox, 300, offset);
+        check(ui.impl->active == 990 && offset == 0, "scrollbar does not steal a press already owned by a child");
+        ui.end_frame();
+        ui.impl->active = 0;
+        ui.begin_frame(260, 160, .016f, 1);
+        ui.impl->input.pressed[0] = true;
+        ui.push_clip({0, 0, 10, 10});
+        const bool hot = aino::detail::scrollbar_interact(ui.impl, 991, kBox, 300, offset);
+        ui.pop_clip();
+        check(!hot && ui.impl->active == 0 && offset == 0, "clipped scrollbar cannot hover or capture a press");
+        ui.end_frame();
+    }
 
     // ---------------------------------------------------------------- 基础几何
     {

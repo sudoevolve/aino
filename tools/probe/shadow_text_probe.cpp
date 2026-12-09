@@ -377,12 +377,39 @@ static void test_directwrite() {
     fallback.release();
 }
 
+static void test_cached_directwrite_pixels() {
+    Harness h(true);
+    const std::string text = "Cache é 中文 العربية";
+    for (float size : {13.f, 16.25f, 19.5f, 26.f})
+        for (bool dark : {false, true}) {
+            for (int variant = 0; variant < 4; ++variant) {
+                const auto background = dark ? Color(28, 28, 30) : Color(245, 245, 247);
+                const auto foreground = dark ? Color(240, 240, 240, variant & 1 ? 143 : 255)
+                                             : Color(20, 20, 20, variant & 1 ? 143 : 255);
+                const Rect clip = variant & 2 ? Rect(30, 22, 160, 25) : Rect(0, 0, W, H);
+                h.cv.clear(background);
+                h.dw.draw(h.cv, text, 20.25f, 20.5f, size, 400, foreground, clip);
+                GdiFlush();
+                const std::vector<uint8_t> first(h.cv.px, h.cv.px + size_t(h.cv.stride) * h.cv.h);
+                // The second paint admits; the third exercises the actual hit.
+                for (int pass = 0; pass < 2; ++pass) {
+                    h.cv.clear(background);
+                    h.dw.draw(h.cv, text, 20.25f, 20.5f, size, 400, foreground, clip);
+                    GdiFlush();
+                    check(std::memcmp(first.data(), h.cv.px, first.size()) == 0,
+                          "cached DirectWrite preserves exact cold pixels, alpha, subpixels and clipping");
+                }
+            }
+        }
+}
+
 int main() {
     test_shadow();
     test_text_wrap();
     test_nav_item();
     test_measured_height();
     test_directwrite();
+    test_cached_directwrite_pixels();
     std::printf("\n通过 %d 项，失败 %d 项\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }

@@ -93,7 +93,7 @@ target_compile_definitions(main PRIVATE
 # aino 需要：libandroid（ANativeWindow / AFontMatcher / AConfiguration）、liblog
 find_library(ANDROID_LIB android)
 find_library(LOG_LIB log)
-target_link_libraries(main PRIVATE ${ANDROID_LIB} ${LOG_LIB})
+target_link_libraries(main PRIVATE ${ANDROID_LIB} ${LOG_LIB} ${CMAKE_DL_LIBS})
 
 # Release 下去符号减体积
 target_link_options(main PRIVATE -Os -s)
@@ -104,7 +104,7 @@ add_executable(aino_android_touch_probe EXCLUDE_FROM_ALL ${AINO_ROOT}/tools/prob
 target_include_directories(aino_android_touch_probe PRIVATE ${AINO_ROOT} ${FT_SOURCE_DIR}/include)
 target_compile_options(aino_android_touch_probe PRIVATE -ffunction-sections -fdata-sections)
 target_link_options(aino_android_touch_probe PRIVATE -Wl,--gc-sections)
-target_link_libraries(aino_android_touch_probe PRIVATE ${ANDROID_LIB} ${LOG_LIB})
+target_link_libraries(aino_android_touch_probe PRIVATE ${ANDROID_LIB} ${LOG_LIB} ${CMAKE_DL_LIBS})
 endif()
 
 if(EXISTS "${AINO_ROOT}/tools/probe/android_icons_probe.cpp")
@@ -112,5 +112,19 @@ add_executable(aino_android_icons_probe EXCLUDE_FROM_ALL ${AINO_ROOT}/tools/prob
 target_include_directories(aino_android_icons_probe PRIVATE ${AINO_ROOT} ${FT_SOURCE_DIR}/include)
 target_compile_options(aino_android_icons_probe PRIVATE -ffunction-sections -fdata-sections)
 target_link_options(aino_android_icons_probe PRIVATE -Wl,--gc-sections)
-target_link_libraries(aino_android_icons_probe PRIVATE ${ANDROID_LIB} ${LOG_LIB})
+target_link_libraries(aino_android_icons_probe PRIVATE ${ANDROID_LIB} ${LOG_LIB} ${CMAKE_DL_LIBS})
+endif()
+
+foreach(probe ime_edits image_sampling image_sampling_scalar)
+    string(REPLACE "_scalar" "" source "${probe}")
+    if(EXISTS "${AINO_ROOT}/tools/probe/${source}_probe.cpp")
+        add_executable(aino_android_${probe}_probe EXCLUDE_FROM_ALL "${AINO_ROOT}/tools/probe/${source}_probe.cpp")
+        target_include_directories(aino_android_${probe}_probe PRIVATE ${AINO_ROOT} ${FT_SOURCE_DIR}/include)
+        target_compile_options(aino_android_${probe}_probe PRIVATE -ffunction-sections -fdata-sections)
+        target_link_options(aino_android_${probe}_probe PRIVATE -Wl,--gc-sections)
+        target_link_libraries(aino_android_${probe}_probe PRIVATE ${ANDROID_LIB} ${LOG_LIB} ${CMAKE_DL_LIBS})
+    endif()
+endforeach()
+if(TARGET aino_android_image_sampling_scalar_probe)
+    target_compile_definitions(aino_android_image_sampling_scalar_probe PRIVATE AINO_DISABLE_SIMD)
 endif()

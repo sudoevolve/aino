@@ -275,7 +275,32 @@ static void native_lifecycle() {
 static void native_lifecycle() {}
 #endif
 
+static void hover_snapshot_checks() {
+    using namespace aino;
+    Ui ui;
+    ui.impl->input.mouse = {10, 10};
+    frame(ui);
+    detail::interact(ui.impl, 900, {0, 0, 200, 200}, true);
+    detail::interact(ui.impl, 901, {0, 0, 80, 40}, true);
+    detail::interact(ui.impl, 902, {0, 50, 80, 40}, true);
+    ui.end_frame();
+    check(!ui.impl->hover_would_change(20, 20), "movement within one nested child skips rendering");
+    check(ui.impl->hover_would_change(20, 60), "crossing child bounds wakes hover even inside the parent");
+    check(ui.impl->hover_would_change(120, 120), "leaving child for its parent wakes hover");
+
+    ui.impl->input.mouse = {250, 250};
+    frame(ui);
+    ui.impl->gate_claim({0, 0, 200, 200}, Ui::Impl::Z_FRAME_END);
+    ui.end_frame();
+    frame(ui);
+    { Ui::Impl::SeqFrameEnd layer(ui.impl); detail::interact(ui.impl, 903, {0, 50, 80, 40}, true); }
+    ui.impl->gate_claim({0, 0, 200, 200}, Ui::Impl::Z_FRAME_END);
+    ui.end_frame();
+    check(ui.impl->hover_would_change(20, 60), "new popup bounds publish before idle motion decisions, including gated-out pointers");
+}
+
 int main() {
+    hover_snapshot_checks();
     shared_lifecycle();
     overlay_input_checks();
     overlay_menu_lifecycle_checks();

@@ -47,6 +47,19 @@ static void test_font_name() {
     check(r.empty(), "非字体文件返回空", "-> \"" + r + "\"");
     check(aino::detail::font_family_from_file("").empty(), "空路径返回空");
     check(aino::detail::font_family_from_file("C:\\没有这个文件.ttf").empty(), "不存在的路径返回空");
+    const auto resolved = aino::detail::resolve_font_path("segoeui.ttf");
+    check(aino::detail::font_family_from_file(resolved) == "Segoe UI",
+          "bare font filename searches Windows Fonts");
+    const auto expanded = aino::detail::resolve_font_path("%WINDIR%/Fonts/segoeui.ttf");
+    check(aino::detail::font_family_from_file(expanded) == "Segoe UI",
+          "font path expands Windows environment variables");
+    const std::string missing = "C:/aino-missing-directory/segoeui.ttf";
+    check(aino::detail::resolve_font_path(missing) == missing,
+          "explicit missing path does not select a different font");
+    const auto collection = aino::detail::resolve_font_path("msyh.ttc");
+    if (GetFileAttributesW(aino::detail::to_wide(collection).c_str()) != INVALID_FILE_ATTRIBUTES)
+        check(!aino::detail::font_family_from_file(collection).empty(),
+              "TTC first face exposes its font family");
 }
 
 // ---------------------------------------------------------------- 2. 尺寸约束
@@ -123,11 +136,60 @@ static void test_not_resizable() {
     win.close();
 }
 
+static void test_dpi_constraints() {
+    aino::WindowConfig cfg;
+    cfg.min_width = 400; cfg.min_height = 280;
+    cfg.max_width = 900; cfg.max_height = 0;
+    aino::Window window(cfg);
+    if (!window.ok()) { check(false, "DPI constraint window created"); return; }
+    auto* state = static_cast<aino::detail::Win32State*>(window.impl->native);
+    const DWORD style = DWORD(GetWindowLongPtrW(state->hwnd, GWL_STYLE));
+    using Adjust = BOOL (WINAPI*)(LPRECT, DWORD, BOOL, DWORD, UINT);
+    const auto adjust = aino::detail::dll_proc<Adjust>(GetModuleHandleW(L"user32.dll"), "AdjustWindowRectExForDpi");
+    for (UINT dpi : {96u, 144u, 192u, 96u}) {
+        RECT proposed{};
+        GetWindowRect(state->hwnd, &proposed);
+        SendMessageW(state->hwnd, WM_DPICHANGED, MAKEWPARAM(dpi, dpi), reinterpret_cast<LPARAM>(&proposed));
+        RECT expected{0, 0, MulDiv(400, int(dpi), 96), MulDiv(280, int(dpi), 96)};
+        if (adjust) adjust(&expected, style, FALSE, 0, dpi);
+        else AdjustWindowRectEx(&expected, style, FALSE, 0);
+        MINMAXINFO hints{};
+        SendMessageW(state->hwnd, WM_GETMINMAXINFO, 0, reinterpret_cast<LPARAM>(&hints));
+        check(hints.ptMinTrackSize.x == expected.right - expected.left
+            && hints.ptMinTrackSize.y == expected.bottom - expected.top,
+            "DPI message updates logical minimum with non-client frame");
+        check(window.impl->max_ph == 0 && window.impl->max_pw > 0, "unbounded height stays independent of bounded width");
+    }
+}
+
+static void test_refresh_period() {
+    aino::Window window({400, 300, "refresh period"});
+    check(window.ok(), "refresh window created");
+    if (!window.ok())
+        return;
+    auto* state = static_cast<aino::detail::Win32State*>(window.impl->native);
+    check(window.impl->anim_budget_us == aino::detail::win_refresh_budget_us(state->hwnd),
+          "default frame period follows display");
+    window.impl->display_refresh(144);
+    check(window.impl->anim_budget_us == 6944 && window.impl->move_budget_us == 6944,
+          "144 Hz retains microsecond precision");
+    window.set_move_fps(30);
+    window.impl->display_refresh(120);
+    check(window.impl->anim_budget_us == 8333 && window.impl->move_budget_us == 33333,
+          "display change preserves explicit pointer frame rate");
+    window.set_anim_fps(60);
+    window.impl->display_refresh(240);
+    check(window.impl->anim_budget_us == 16667 && window.impl->move_budget_us == 16667,
+          "explicit animation frame rate stays independent of display changes");
+}
+
 int main() {
     test_font_name();
     test_min_max();
     test_center();
     test_not_resizable();
+    test_dpi_constraints();
+    test_refresh_period();
     std::printf("=== 通过 %d 项，失败 %d 项 ===\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }

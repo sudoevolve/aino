@@ -10,6 +10,24 @@
 #include <vector>
 
 int main() {
+#ifdef AINO_PLATFORM_WINDOWS
+    // Source availability is distinct from mask blending. A missing Navigation
+    // glyph previously made both the gallery heading and navigation row blank.
+    int missing = 0;
+    for (int size : {16, 20, 24, 33})
+        for (unsigned i = 0; i < unsigned(aino::SystemIcon::Count); ++i) {
+            const auto loaded = aino::detail::load_system_icon(aino::SystemIcon(i), size);
+            const bool ink = std::any_of(loaded.alpha.begin(), loaded.alpha.end(), [](uint8_t a) {
+                return a != 0;
+            });
+            if (!ink) {
+                ++missing;
+                std::printf("[FAIL] system icon %u missing at %d px\n", i, size);
+            }
+        }
+    if (missing)
+        return 1;
+#endif
     const int W = 200, H = 120;
     std::vector<uint8_t> a(size_t(W) * H * 4, 240), b(size_t(W) * H * 4, 240);
     aino::Canvas ca; ca.px = a.data(); ca.w = W; ca.h = H; ca.stride = W * 4;

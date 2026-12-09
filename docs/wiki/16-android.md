@@ -196,7 +196,7 @@ d8 出 dex → zipalign → apksigner（调试签名用 `~/.android/debug.keysto
 
 GitHub Actions 的 `Android / arm64 APK` 任务使用 NDK 26 构建 APK，并将产物上传为
 `aino-android-arm64`，另构建独立的初始应用并上传 `aino-android-starter`；
-该任务验证编译和打包，不替代设备上的生命周期与输入验证。
+该任务验证编译和打包；另有 API 29/35 x86_64 模拟器任务运行触摸、图标、IME 事务和图片采样回归，并检查应用启动。模拟器结果不替代真机高刷新率与性能验证。
 
 离线环境可指定已解压的 FreeType 源码：
 

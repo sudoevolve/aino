@@ -205,11 +205,6 @@ static aino::Theme app_theme(bool dark) {
 }
 
 int main() {
-#if defined(AINO_PLATFORM_X11)
-    // X11 的后台 wake() 需要在首次建窗前启用线程支持。
-    if (!XInitThreads())
-        return 1;
-#endif
     aino::WindowConfig cfg;
 #if !defined(AINO_PLATFORM_WINDOWS)
     cfg.icon_path = aino::executable_directory() + "aino_icon.png";

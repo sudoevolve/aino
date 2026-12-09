@@ -212,11 +212,80 @@ static void test_outline_fade() {
     check(no_dip(v, v.back(), &d), "淡入无暗闪", d);
 }
 
+static void test_idle_transition_restart() {
+    aino::Ui ui;
+    int requests = 0;
+    ui.impl->request_repaint = [&] { ++requests; };
+    aino::detail::animate_state(ui.impl, 500, 0);
+    for (int cycle = 0; cycle < 3; ++cycle) {
+        ui.impl->dt = .25f; // event-driven window wakes after a long idle
+        const float start = aino::detail::animate_value(ui.impl, 500, 1, 22);
+        check(start > 0 && start < .6f, "each idle-to-hover transition retains intermediate frames");
+        ui.impl->dt = 1.0f / 60;
+        for (int i = 0; i < 90; ++i) aino::detail::animate_value(ui.impl, 500, 1, 22);
+        ui.impl->dt = .25f;
+        const float leaving = aino::detail::animate_value(ui.impl, 500, 0, 22);
+        check(leaving > .4f && leaving < 1, "each idle-to-leave transition fades instead of snapping");
+        ui.impl->dt = 1.0f / 60;
+        for (int i = 0; i < 90; ++i) aino::detail::animate_value(ui.impl, 500, 0, 22);
+    }
+    requests = 0;
+    aino::detail::animate_value(ui.impl, 500, 0, 22);
+    check(requests == 0, "settled repeated transitions stop requesting frames");
+
+    aino::Ui half_rate;
+    ui.impl->dt = 1.0f / 60;
+    half_rate.impl->dt = 1.0f / 30;
+    for (int i = 0; i < 12; ++i) aino::detail::animate_value(ui.impl, 501, 1, 18);
+    for (int i = 0; i < 6; ++i) aino::detail::animate_value(half_rate.impl, 501, 1, 18);
+    check(std::fabs(ui.impl->anim[501] - half_rate.impl->anim[501]) < .001f,
+          "hover progression remains consistent at 30 and 60 fps");
+}
+
+static void test_context_menu_pointer_highlight() {
+    Surface s(400, 300);
+    Harness h(&s);
+    auto& ui = h.ui;
+    const aino::Rect area(10, 10, 300, 250);
+    const auto id = ui.impl->widget_id("ctxmenu", area, 3);
+    auto draw = [&] { ui.clear(ui.theme().window_bg); ui.context_menu(area, {"one", "two", "three"}, nullptr); };
+    ui.impl->input.mouse = {50, 50};
+    ui.impl->input.pressed[1] = ui.impl->input.down[1] = true;
+    h.frame(50, 50, 400, 300, draw);
+    ui.impl->input.down[1] = false; ui.impl->input.released[1] = true;
+    h.frame(50, 50, 400, 300, draw);
+    auto list = ui.impl->gate_next_allow[ui.impl->gate_next_allow_n - 1];
+    const int x = int(list.right() - 14), first_y = int(list.y + 16), second_y = int(list.y + 40);
+    for (int i = 0; i < 40; ++i) h.frame(50, 50, 400, 300, draw);
+    check(ui.impl->focus_by_mouse && std::fabs(luma(s.at(x, first_y)) - luma(ui.theme().popover_bg)) < 2,
+          "right-click opening does not paint a permanent first-row keyboard highlight");
+    ui.impl->input.mouse_delta = {12, 30};
+    h.frame(float(x), float(second_y), 400, 300, draw);
+    for (int i = 0; i < 40; ++i) h.frame(float(x), float(second_y), 400, 300, draw);
+    check(luma(s.at(x, first_y)) > luma(s.at(x, second_y)) + 5,
+          "pointer over second menu row leaves only that row highlighted");
+    ui.impl->input.key_pressed[aino::KEY_DOWN] = true;
+    h.frame(float(x), float(second_y), 400, 300, draw);
+    check(!ui.impl->focus_by_mouse && ui.impl->focus_id == aino::detail::popup_item_id(id, 2),
+          "keyboard navigation takes over from the pointer candidate");
+    ui.impl->input.mouse_delta = {1, 0};
+    h.frame(float(x + 1), float(second_y), 400, 300, draw);
+    check(ui.impl->focus_by_mouse && ui.impl->focus_id == aino::detail::popup_item_id(id, 1),
+          "pointer movement inside an existing row takes highlight ownership back");
+    ui.impl->input.mouse_delta = {0, 150};
+    h.frame(350, 270, 400, 300, draw);
+    for (int i = 0; i < 40; ++i) h.frame(350, 270, 400, 300, draw);
+    check(std::fabs(luma(s.at(x, first_y)) - luma(s.at(x, second_y))) < 2,
+          "leaving the menu fades every pointer highlight without closing it");
+}
+
 int main() {
     test_state_fill();
     test_button_fade();
     test_nav_item_fade();
     test_outline_fade();
+    test_idle_transition_restart();
+    test_context_menu_pointer_highlight();
     std::printf("通过 %d 项，失败 %d 项\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

@@ -230,6 +230,24 @@ static void test_button() {
     auto ddraw = [&]() { if (ui.button("禁用", box, dis)) ++dh; };
     d.click(box.cx(), box.cy(), ddraw);
     check(dh == 0, "disabled 不响应点击", "hits=" + num(dh));
+
+    // Body is outside the clip, but its focused ring extends into it.
+    auto clipped_focus = [&] {
+        ui.clear(aino::Color::white());
+        ui.impl->focus = reinterpret_cast<void*>(uintptr_t(ui.impl->widget_id("button", box, 0, 907)));
+        ui.impl->focus_by_mouse = false;
+        ui.push_clip({141, 20, 8, 36});
+        ui.button("focus", box, aino::Style().id(907));
+        ui.pop_clip();
+    };
+    d.idle(clipped_focus);
+    int ring_pixels = 0;
+    for (int y = 20; y < 56; ++y)
+        for (int x = 141; x < 149; ++x) {
+            const auto pixel = sf.at(float(x), float(y));
+            ring_pixels += pixel.r != 255 || pixel.g != 255 || pixel.b != 255;
+        }
+    check(ring_pixels > 0, "clipped button keeps the visible outer focus ring");
 }
 
 // ---------------------------------------------------------------- 2. 图标按钮
@@ -511,6 +529,10 @@ static void test_tabs() {
     check(idx == 2, "溢出页签可向后翻到末项");
     d.idle(overflow);
     check(closed == -1, "翻页不会误关闭页签");
+    const auto tabs_base = ui.impl->widget_id("tabs", narrow, 0, style.identity);
+    const auto last_tab = ui.impl->widget_id("tab", {}, 0, aino::detail::hash_combine(tabs_base, 3));
+    check(ui.impl->anim.peek(last_tab * 47u + 1u) != nullptr,
+          "overflow tab animation identity is derived from the parent and item, not its scrolled position");
     ui.set_theme(aino::Theme::dark());
     d.idle(overflow);
     d.click(93, narrow.cy(), overflow);
@@ -867,7 +889,7 @@ static void test_stable_identity() {
     for (bool multiline : {false, true}) {
         std::string a = "session-A", b = "session-B";
         std::string* current = &a;
-        aino::Rect box(20, 20, 250, multiline ? 100 : 36);
+        aino::Rect box(20, 20, 250, multiline ? 100.0f : 36.0f);
         uint64_t explicit_id = 0, scope_id = 100;
         auto draw = [&] {
             auto owner = ui.state_scope(scope_id);
@@ -939,6 +961,131 @@ static void test_caret_schedule() {
     }
 }
 
+// Release-only coverage for commands coalesced by the native event pump.
+static void test_coalesced_edit_and_scroll() {
+    for (bool multiline : {false, true}) {
+        Surface sf(640, 480);
+        Harness h(&sf);
+        auto& ui = h.ui;
+        Driver d{ui, 640, 480};
+        std::string value = "abcdef";
+        const aino::Rect box(20, 20, 300, multiline ? 100.0f : 36.0f);
+        auto draw = [&] {
+            if (multiline) ui.textarea(&value, box, aino::Style().id(901));
+            else ui.input(&value, box, aino::Style().id(901));
+        };
+        d.click(70, 35, draw);
+        ui.impl->caret = 6; ui.impl->sel_anchor = 0;
+        d.begin();
+        d.in().key_pressed[aino::KEY_BACKSPACE] = true;
+        d.in().key_pressed[aino::KEY_DELETE] = true;
+        d.in().key_pressed[aino::KEY_END] = true;
+        d.in().text_input = "x";
+        draw(); d.end();
+        check(value == "x" && ui.impl->caret == 1, "selection delete + Delete + End + text in one frame is bounded");
+        value = "abcdef"; ui.impl->caret = 6; ui.impl->sel_anchor = -1;
+        d.begin();
+        d.in().key_repeat[aino::KEY_BACKSPACE] = 3;
+        draw(); d.end();
+        check(value == "abc" && ui.impl->caret == 3, "all coalesced backspace repeats are applied");
+        if (multiline) {
+            value.clear();
+            for (int i = 0; i < 40; ++i) value += "line\n";
+            ui.impl->caret = 0;
+            d.idle(draw);
+            const auto id = ui.impl->widget_id("textarea", box, 0, 901);
+            d.begin(); d.in().mouse = {60, 60}; d.in().wheel = -3;
+            draw(); d.end();
+            const float offset = ui.impl->flags[id * 89u + 1u];
+            d.idle(draw);
+            check(offset > 0 && ui.impl->flags[id * 89u + 1u] == offset,
+                  "focused textarea wheel offset survives an idle frame");
+            ui.set_focus(nullptr); ui.impl->caret = 0;
+            d.idle(draw);
+            check(ui.impl->flags[id * 89u + 1u] == offset, "unfocused textarea does not follow another editor's caret");
+        }
+    }
+}
+
+static void test_disabled_capture_and_long_popups() {
+    Surface sf(640, 480);
+    Harness h(&sf);
+    auto& ui = h.ui;
+    Driver d{ui, 640, 480};
+    float value = .5f;
+    bool disabled = false;
+    auto slider = [&] { aino::Style st; st.disabled = disabled; ui.slider(&value, 0, 1, {20, 20, 300, 30}, st); };
+    d.press(170, 35, slider);
+    const float held_value = value;
+    disabled = true;
+    d.begin(); d.in().mouse = {300, 35}; d.in().down[0] = true;
+    slider(); d.end();
+    check(value == held_value && ui.impl->active == 0, "disabling a held slider cancels capture without changing its model");
+    disabled = false;
+    d.click(170, 35, slider);
+    const float before_clip = value;
+    d.begin(); d.in().key_pressed[aino::KEY_END] = true;
+    ui.push_clip({400, 300, 20, 20}); slider(); ui.pop_clip(); d.end();
+    check(value == before_clip, "fully clipped slider cannot receive keyboard changes");
+
+    std::vector<std::string> items;
+    for (int i = 0; i < 50; ++i) items.push_back("item " + std::to_string(i));
+    for (int kind = 0; kind < 4; ++kind) {
+        ui.set_focus(nullptr);
+        int selected = 0, clicked = -1;
+        auto draw = [&] {
+            const aino::Rect trigger(20, 20, 160, 28);
+            if (kind == 0) {
+                ui.push_clip(trigger);
+                ui.select(items, &selected, trigger);
+                ui.pop_clip();
+            }
+            if (kind == 1) ui.menu("menu", items, &clicked, trigger);
+            if (kind == 2) ui.context_menu({0, 0, 200, 100}, items, &clicked);
+            if (kind == 3) { auto p = ui.menubar({"menu"}, {items}, trigger); if (p.item >= 0) clicked = p.item; }
+        };
+        d.idle(draw);
+        if (kind == 2) d.right_click(40, 30, draw); else d.click(40, 30, draw);
+        d.key(aino::KEY_END, draw);
+        bool last_visible = false, bounds_ok = true;
+        for (const auto& target : ui.impl->focus_targets) if (target.z >= aino::Ui::Impl::Z_FRAME_END) {
+            last_visible |= target.id == ui.impl->focus_id;
+            bounds_ok &= target.box.y >= 0 && target.box.bottom() <= 480;
+        }
+        check(last_visible && bounds_ok, "End scrolls a long popup's focused row into the window");
+        d.key(aino::KEY_ENTER, draw);
+        check((kind == 0 ? selected : clicked) == 49, "last item of a long popup is keyboard reachable");
+    }
+}
+
+static void test_large_text_line_reuse() {
+    Surface sf(640, 480);
+    Harness h(&sf);
+    Driver d{h.ui, 640, 480};
+    auto& ui = h.ui;
+    std::string value;
+    for (int i = 0; i < 4000; ++i)
+        value += "cached line 中文 é 0123456789\n";
+    const auto initial = value;
+    const aino::Rect box(20, 20, 500, 240);
+    auto draw = [&] {
+        ui.textarea(&value, box, aino::Style().id(1901));
+    };
+    d.click(30, 35, draw);
+    ui.impl->caret = 0;
+    ui.impl->sel_anchor = -1;
+    d.type("x", draw);
+    check(value == "x" + initial && ui.impl->caret == 1, "large cached textarea inserts without stale count");
+    d.key(aino::KEY_BACKSPACE, draw);
+    check(value == initial && ui.impl->caret == 0, "large cached textarea deletes after index reuse");
+    value[0] = 'A';
+    d.idle(draw);
+    const auto id = ui.impl->widget_id("textarea", box, 0, 1901);
+    const auto* cache = ui.impl->text_lines.peek(id);
+    check(cache && cache->src == value && cache->lines.front()[0] == 'A',
+          "same-byte-length external mutation invalidates reused line cache");
+}
+
 int main() {
     std::printf("== 存量控件交互断言 ==\n");
     test_button();
@@ -962,6 +1109,9 @@ int main() {
     test_degenerate();
     test_stable_identity();
     test_caret_schedule();
+    test_coalesced_edit_and_scroll();
+    test_disabled_capture_and_long_popups();
+    test_large_text_line_reuse();
     std::printf("=== 通过 %d 项，失败 %d 项 ===\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

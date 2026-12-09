@@ -1,9 +1,10 @@
-"""按需运行功能回归；默认执行核心交互检查，性能使用 perf_gallery.py。"""
+"""发布验收入口：--full 先运行 CMake/CTest 核心，再补 Windows 实窗检查。"""
 
 import argparse
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 
@@ -27,9 +28,45 @@ def step(name, ok, detail=""):
     return ok
 
 
-def build():
-    r = run([PY, os.path.join(HERE, "build.py")])
-    return r.returncode == 0, (r.stdout or r.stderr)[-400:]
+def release_core(build_dir, config, no_build):
+    """CTest is the source of truth for core probe registration on every platform."""
+    if no_build:
+        cache = Path(build_dir) / "CMakeCache.txt"
+        registered = Path(build_dir) / "CTestTestfile.cmake"
+        if (not cache.is_file() or not registered.is_file()
+                or not re.search(r"^AINO_BUILD_TESTS:BOOL=ON$", cache.read_text(encoding="utf-8"), re.M)):
+            return False, "--no-build 需要已配置 AINO_BUILD_TESTS=ON 的候选构建目录"
+    cmake = os.environ.get("AINO_CMAKE") or shutil.which("cmake")
+    env = None
+    if os.name == "nt":
+        try:
+            from msvc_build import CMAKE, msvc_env
+            cmake = cmake or CMAKE
+            if not no_build:
+                env = msvc_env()
+        except (SystemExit, OSError) as error:
+            return False, str(error)
+    if not cmake:
+        return False, "找不到 CMake；可通过 AINO_CMAKE 指定"
+    commands = []
+    if not no_build:
+        commands += [[cmake, "-S", ROOT, "-B", build_dir, "-DAINO_BUILD_TESTS=ON",
+                      "-DAINO_BUILD_EXAMPLES=ON", "-DCMAKE_BUILD_TYPE=" + config],
+                     [cmake, "--build", build_dir, "--config", config, "--parallel", "2"]]
+    ctest_name = "ctest.exe" if os.name == "nt" else "ctest"
+    ctest = str(Path(cmake).resolve().with_name(ctest_name))
+    if not Path(ctest).is_file():
+        ctest = shutil.which("ctest")
+    if not ctest:
+        return False, "找不到与 CMake 配套的 CTest"
+    commands.append([ctest, "--test-dir", build_dir, "-C", config, "--output-on-failure", "--parallel", "2"])
+    for command in commands:
+        print("[release]", " ".join(command), flush=True)
+        result = run(command, cwd=ROOT, env=env, timeout=1800)
+        print(result.stdout)
+        if result.returncode:
+            return False, ((result.stdout or "") + (result.stderr or ""))[-2000:]
+    return True, "CMake/CTest 核心发布验收完成"
 
 
 def build_probe(name):
@@ -62,24 +99,6 @@ def run_probe(name):
     ok = r.returncode == 0
     tail = [l for l in out.strip().splitlines() if l.strip()][-1:] or [""]
     return ok, tail[0][:90]
-
-
-def ci_pixels(no_build=False):
-    if not no_build:
-        r = run([PY, os.path.join(HERE, "cl_one.py"),
-                 os.path.join(ROOT, "tools", "ci_pixels.cpp"),
-                 os.path.join(ROOT, "build", "ci_pixels.exe"),
-                 "/utf-8", "user32.lib", "gdi32.lib", "msimg32.lib"], cwd=ROOT)
-        if r.returncode != 0:
-            return False, "编译失败: " + ((r.stdout or "") + (r.stderr or ""))[-160:]
-    exe = os.path.join(ROOT, "build", "ci_pixels.exe")
-    r = run([exe], cwd=ROOT)
-    out = (r.stdout or "") + (r.stderr or "")
-    fails = [l.strip() for l in out.splitlines() if "[ FAIL ]" in l]
-    if fails:
-        return False, fails[0][:150]
-    tail = [l for l in out.splitlines() if l.startswith("===")][-1:] or [""]
-    return r.returncode == 0, tail[0][:60]
 
 
 def verify_gallery(extra=()):
@@ -127,6 +146,8 @@ PROBES = (
 
 CORE = {"state_lifetime_probe", "wake_probe", "window_wake_probe", "capture_probe", "macos_gallery_probe", "interaction_probe", "widget_probe", "overlay_probe",
         "click_probe", "scrollbar_probe", "hover_fade_probe"}
+# Only checks not already registered in CTest belong here. Core registration stays in CMake.
+WINDOWS_EXTRAS = {"hover_anim_probe", "ime_probe", "resize_probe", "ime_comp_probe"}
 
 
 def child_window_probe():
@@ -138,26 +159,40 @@ def child_window_probe():
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     group = ap.add_mutually_exclusive_group()
-    group.add_argument("--full", action="store_true", help="全部探针及实窗检查")
+    group.add_argument("--full", action="store_true", help="CTest 核心发布验收及 Windows 补充检查")
     group.add_argument("--only", help="逗号分隔的探针名称")
     ap.add_argument("--no-build", action="store_true", help="直接使用已有产物")
     ap.add_argument("--list", action="store_true", help="列出可选探针")
+    ap.add_argument("--build-dir", default=str(Path(ROOT) / "build" / "release-check"))
+    ap.add_argument("--config", default="Release")
     args = ap.parse_args()
     results.clear()
     if args.list:
         for name, label in PROBES:
             print(name + ": " + label)
         return 0
-    wanted = set(args.only.split(",")) if args.only else (set(n for n, _ in PROBES) if args.full else CORE)
+    if args.full:
+        ok, detail = release_core(os.path.abspath(args.build_dir), args.config, args.no_build)
+        step("核心发布验收", ok, detail)
+        if not ok:
+            return 1
+        if os.name != "nt":
+            print("Windows 实窗补充检查不适用于此平台；核心检查由 CTest 完成。")
+            return 0
+    wanted = set(args.only.split(",")) if args.only else (WINDOWS_EXTRAS if args.full else CORE)
     unknown = wanted - {n for n, _ in PROBES}
     if unknown:
         ap.error("未知探针: " + ", ".join(sorted(unknown)))
     selected = [p for p in PROBES if p[0] in wanted]
-    if args.full and not args.no_build:
-        ok, detail = build()
-        step("构建画廊", ok, detail if not ok else "")
-        if not ok:
+    if args.full:
+        gallery = next((path for path in (
+            Path(args.build_dir) / args.config / "aino_gallery.exe",
+            Path(args.build_dir) / "aino_gallery.exe") if path.is_file()), None)
+        if gallery is None:
+            step("发布画廊产物", False, "指定构建目录中没有 aino_gallery.exe")
             return 1
+        # Both desktop scripts must inspect the exact CMake build validated above.
+        os.environ["AINO_GALLERY_EXE"] = str(gallery.resolve())
     for name, label in selected:
         if not args.no_build:
             ok, detail = build_probe(name)
@@ -168,7 +203,6 @@ def main():
         step(label, ok, detail)
     if args.full:
         for name, check in (("画廊实窗", verify_gallery),
-                            ("跨平台图元", lambda: ci_pixels(args.no_build)),
                             ("子窗口", child_window_probe)):
             ok, detail = check()
             step(name, ok, detail)

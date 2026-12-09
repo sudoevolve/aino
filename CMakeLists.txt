@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.15)
 cmake_policy(SET CMP0091 NEW)
-project(aino_demo VERSION 0.5.5 LANGUAGES CXX)
+project(aino_demo VERSION 0.5.6 LANGUAGES CXX)
 
 if(MSVC AND CMAKE_GENERATOR MATCHES "Ninja")
     include(cmake/MsvcDependencies.cmake)
@@ -50,7 +50,14 @@ include(CMakePackageConfigHelpers)
 configure_package_config_file(cmake/ainoConfig.cmake.in "${CMAKE_CURRENT_BINARY_DIR}/ainoConfig.cmake"
     INSTALL_DESTINATION lib/cmake/aino)
 write_basic_package_version_file("${CMAKE_CURRENT_BINARY_DIR}/ainoConfigVersion.cmake"
-    VERSION ${PROJECT_VERSION} COMPATIBILITY SameMajorVersion)
+    VERSION ${PROJECT_VERSION} COMPATIBILITY SameMinorVersion)
+# 0.5.4 removed earlier source APIs; accepting all major=0 versions is incorrect.
+# Keep compatible 0.5.4+ patch consumers working, including non-EXACT requests.
+file(APPEND "${CMAKE_CURRENT_BINARY_DIR}/ainoConfigVersion.cmake" "
+if(PACKAGE_FIND_VERSION VERSION_LESS \"0.5.4\")
+    set(PACKAGE_VERSION_COMPATIBLE FALSE)
+endif()
+")
 install(TARGETS aino EXPORT ainoTargets)
 install(FILES aino.hpp DESTINATION include)
 install(EXPORT ainoTargets NAMESPACE aino:: DESTINATION lib/cmake/aino)
@@ -126,11 +133,18 @@ function(aino_configure_target name)
 endfunction()
 
 # 每个顶层 .cpp 是一个独立示例；添加或删除文件会触发重新配置。
-file(GLOB AINO_EXAMPLE_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/examples/*.cpp")
-foreach(source IN LISTS AINO_EXAMPLE_SOURCES)
-    get_filename_component(stem "${source}" NAME_WE)
-    aino_add_demo("aino_${stem}" "${source}")
-endforeach()
+set(_aino_examples_default OFF)
+if(CMAKE_SOURCE_DIR STREQUAL PROJECT_SOURCE_DIR)
+    set(_aino_examples_default ON)
+endif()
+option(AINO_BUILD_EXAMPLES "构建独立示例程序" ${_aino_examples_default})
+if(AINO_BUILD_EXAMPLES)
+    file(GLOB AINO_EXAMPLE_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/examples/*.cpp")
+    foreach(source IN LISTS AINO_EXAMPLE_SOURCES)
+        get_filename_component(stem "${source}" NAME_WE)
+        aino_add_demo("aino_${stem}" "${source}")
+    endforeach()
+endif()
 
 option(AINO_BUILD_TESTS "构建 CTest 回归探针（含原生窗口测试）" OFF)
 if(AINO_BUILD_TESTS)
