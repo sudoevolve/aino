@@ -47,6 +47,19 @@ static void test_font_name() {
     check(r.empty(), "非字体文件返回空", "-> \"" + r + "\"");
     check(aino::detail::font_family_from_file("").empty(), "空路径返回空");
     check(aino::detail::font_family_from_file("C:\\没有这个文件.ttf").empty(), "不存在的路径返回空");
+    const auto resolved = aino::detail::resolve_font_path("segoeui.ttf");
+    check(aino::detail::font_family_from_file(resolved) == "Segoe UI",
+          "bare font filename searches Windows Fonts");
+    const auto expanded = aino::detail::resolve_font_path("%WINDIR%/Fonts/segoeui.ttf");
+    check(aino::detail::font_family_from_file(expanded) == "Segoe UI",
+          "font path expands Windows environment variables");
+    const std::string missing = "C:/aino-missing-directory/segoeui.ttf";
+    check(aino::detail::resolve_font_path(missing) == missing,
+          "explicit missing path does not select a different font");
+    const auto collection = aino::detail::resolve_font_path("msyh.ttc");
+    if (GetFileAttributesW(aino::detail::to_wide(collection).c_str()) != INVALID_FILE_ATTRIBUTES)
+        check(!aino::detail::font_family_from_file(collection).empty(),
+              "TTC first face exposes its font family");
 }
 
 // ---------------------------------------------------------------- 2. 尺寸约束

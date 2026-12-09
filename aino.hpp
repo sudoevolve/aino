@@ -48,11 +48,11 @@
 /**
  * @brief 库的修订版本整数。
  */
-#define AINO_VERSION_PATCH 5
+#define AINO_VERSION_PATCH 6
 /**
  * @brief 完整版本的字符串字面量。
  */
-#define AINO_VERSION "0.5.5"
+#define AINO_VERSION "0.5.6"
 
 #include <cstdint>
 #include <cstddef>
@@ -3412,7 +3412,7 @@ struct WindowConfig {
     // 家族名以文件解析结果为准；解析失败才退回 font_family。
     // Linux 不注册字体文件；解析出的家族名仍通过 fontconfig 匹配。
     /**
-     * @brief 可选 TTF/OTF 字体文件的 UTF-8 路径，默认空串；优先从文件解析家族名，解析失败沿用 font_family。Windows/macOS 尝试进程内注册，Linux 仅通过 fontconfig 匹配家族，不注册文件。
+     * @brief 可选 TTF/OTF/TTC 字体文件的 UTF-8 路径，默认空串；仅给文件名时查找常见系统/用户字体目录。优先从文件解析家族名（TTC 取首个字体），解析失败沿用 font_family。Windows/macOS 尝试进程内注册，Linux 仅通过 fontconfig 匹配家族，不注册文件。
      */
     std::string font_path;
     /**
@@ -4263,11 +4263,20 @@ inline std::string font_family_from_file(const std::string& path) {
                                      uint32_t(buf[o + 2]) << 8 | uint32_t(buf[o + 3]) : 0u;
     };
 
-    // 表目录：numTables 在 4；每条记录 16 字节（tag/checksum/offset/length）
-    const uint32_t num_tables = u16(4);
+    // TTC collections use the first face; its table offsets remain file-relative.
+    size_t face = 0;
+    if (u32(0) == 0x74746366u) {
+        if (buf.size() < 16 || !u32(8))
+            return {};
+        face = u32(12);
+        if (face > buf.size() - 12)
+            return {};
+    }
+    // 表目录：numTables 在 face+4；每条记录 16 字节。
+    const uint32_t num_tables = u16(face + 4);
     size_t name_off = 0, name_len = 0;
     for (uint32_t i = 0; i < num_tables && i < 64; ++i) {
-        const size_t rec = 12 + size_t(i) * 16;
+        const size_t rec = face + 12 + size_t(i) * 16;
         if (rec + 16 > buf.size()) break;
         if (buf[rec] == 'n' && buf[rec + 1] == 'a' && buf[rec + 2] == 'm' && buf[rec + 3] == 'e') {
             name_off = u32(rec + 8);
@@ -4304,6 +4313,162 @@ inline std::string font_family_from_file(const std::string& path) {
     if (!fam_win.empty()) return fam_win;          // 家族名优先
     if (!full_win.empty()) return full_win;
     return best_mac;
+}
+
+// Font file lookup is performed only during configuration/resource loading.
+// Keep normal text on the platform family matcher; never scan directories per frame.
+inline std::string font_path_utf8(const std::wstring& text) {
+#ifdef AINO_PLATFORM_WINDOWS
+    if (text.empty())
+        return {};
+    const int n =
+        WideCharToMultiByte(CP_UTF8, 0, text.data(), int(text.size()), nullptr, 0, nullptr, nullptr);
+    std::string out(size_t(n), '\0');
+    if (n)
+        WideCharToMultiByte(CP_UTF8, 0, text.data(), int(text.size()), out.data(), n, nullptr, nullptr);
+    return out;
+#else
+    (void)text;
+    return {};
+#endif
+}
+
+inline std::vector<std::string> font_search_directories() {
+    std::vector<std::string> dirs;
+    auto add = [&](std::string path) {
+        if (path.empty())
+            return;
+        if (path.back() != '/' && path.back() != '\\')
+            path += '/';
+        if (std::find(dirs.begin(), dirs.end(), path) == dirs.end())
+            dirs.push_back(std::move(path));
+    };
+#ifdef AINO_PLATFORM_WINDOWS
+    wchar_t windows[32768]{};
+    const UINT n = GetWindowsDirectoryW(windows, 32768);
+    if (n && n < 32768)
+        add(font_path_utf8(std::wstring(windows, n)) + "/Fonts");
+    else
+        add("C:/Windows/Fonts");
+    for (const auto* variable : {L"LOCALAPPDATA", L"APPDATA"}) {
+        wchar_t user[32768]{};
+        const DWORD count = GetEnvironmentVariableW(variable, user, 32768);
+        if (count && count < 32768)
+            add(font_path_utf8(std::wstring(user, count)) + "/Microsoft/Windows/Fonts");
+    }
+#else
+    const char* home = std::getenv("HOME");
+#ifdef AINO_PLATFORM_MACOS
+    if (home && *home)
+        add(std::string(home) + "/Library/Fonts");
+    for (const char* path : {"/Library/Fonts", "/System/Library/Fonts", "/System/Library/Fonts/Supplemental",
+                             "/Network/Library/Fonts"})
+        add(path);
+#else
+    const char* user_data = std::getenv("XDG_DATA_HOME");
+    if (user_data && *user_data)
+        add(std::string(user_data) + "/fonts");
+    else if (home && *home)
+        add(std::string(home) + "/.local/share/fonts");
+    if (home && *home)
+        add(std::string(home) + "/.fonts");
+    const char* data_dirs = std::getenv("XDG_DATA_DIRS");
+    const std::string data = data_dirs && *data_dirs ? data_dirs : "/usr/local/share:/usr/share";
+    for (size_t first = 0; first < data.size();) {
+        const size_t end = data.find(':', first);
+        const auto part = data.substr(first, end == std::string::npos ? end : end - first);
+        if (!part.empty())
+            add(part + "/fonts");
+        if (end == std::string::npos)
+            break;
+        first = end + 1;
+    }
+    // Debian/Ubuntu, Fedora/RHEL, Arch, openSUSE and common CJK font packages.
+    for (const char* root : {"/usr/share/fonts", "/usr/local/share/fonts"}) {
+        add(root);
+        for (const char* sub : {"truetype",
+                                "opentype",
+                                "TTF",
+                                "OTF",
+                                "dejavu",
+                                "liberation",
+                                "liberation2",
+                                "noto",
+                                "google-noto",
+                                "google-noto-cjk",
+                                "google-noto-sans-cjk-vf",
+                                "google-droid-sans-fonts",
+                                "truetype/dejavu",
+                                "truetype/liberation",
+                                "truetype/liberation2",
+                                "truetype/noto",
+                                "opentype/noto",
+                                "truetype/ubuntu",
+                                "truetype/wqy",
+                                "truetype/droid",
+                                "truetype/freefont",
+                                "truetype/msttcorefonts"})
+            add(std::string(root) + '/' + sub);
+    }
+    add("/usr/X11R6/lib/X11/fonts/TTF");
+#endif
+#endif
+    return dirs;
+}
+
+inline std::string resolve_font_path(const std::string& requested) {
+    if (requested.empty())
+        return {};
+    std::string expanded = requested;
+#ifdef AINO_PLATFORM_WINDOWS
+    const int units = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, requested.data(),
+                                          int(requested.size()), nullptr, 0);
+    if (units <= 0)
+        return requested;
+    std::wstring wide(size_t(units), L'\0');
+    MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, requested.data(), int(requested.size()), wide.data(),
+                        units);
+    const DWORD size = ExpandEnvironmentStringsW(wide.c_str(), nullptr, 0);
+    if (size && size <= 32768) {
+        std::wstring value(size, L'\0');
+        const DWORD written = ExpandEnvironmentStringsW(wide.c_str(), value.data(), size);
+        if (written && written <= size) {
+            value.resize(written - 1);
+            expanded = font_path_utf8(value);
+        }
+    }
+#else
+    if (expanded.compare(0, 2, "~/") == 0)
+        if (const char* home = std::getenv("HOME"))
+            expanded = std::string(home) + expanded.substr(1);
+#endif
+    auto exists = [](const std::string& path) {
+#ifdef AINO_PLATFORM_WINDOWS
+        const int n =
+            MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path.data(), int(path.size()), nullptr, 0);
+        if (n <= 0)
+            return false;
+        std::wstring wide(size_t(n), L'\0');
+        MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path.data(), int(path.size()), wide.data(), n);
+        const DWORD attributes = GetFileAttributesW(wide.c_str());
+        return attributes != INVALID_FILE_ATTRIBUTES && !(attributes & FILE_ATTRIBUTE_DIRECTORY);
+#else
+        std::FILE* file = std::fopen(path.c_str(), "rb");
+        if (!file)
+            return false;
+        std::fclose(file);
+        return true;
+#endif
+    };
+    if (exists(expanded))
+        return expanded;
+    // Explicit paths must not silently resolve to a different same-named font.
+    if (expanded.find_first_of("/\\:") != std::string::npos)
+        return expanded;
+    for (const auto& directory : font_search_directories())
+        if (exists(directory + expanded))
+            return directory + expanded;
+    return expanded;
 }
 
 // =============================================================================
@@ -8415,8 +8580,6 @@ void Ui::draw_image(const Image& image, const Rect& box) {
     const float inv_det = 1.0f / det;
     const float inv_scale = 1.0f / impl->scale;
     const float lx_dx = m.d * inv_scale * inv_det;
-    const float lx_dy = -m.c * inv_scale * inv_det;
-    const float ly_dx = -m.b * inv_scale * inv_det;
     const float ly_dy = m.a * inv_scale * inv_det;
     const float u_scale = 1.0f / box.w;
     const float v_scale = 1.0f / box.h;
@@ -8721,22 +8884,31 @@ void Ui::draw_image(const Image& image, const Rect& box) {
         return;
     }
 
+    // Rotated scanlines can span thousands of pixels. Float accumulation loses
+    // subpixel phase at shallow angles, especially across alternating texels.
+    // Keep only this general mapping in double; the axis-aligned SIMD paths above
+    // retain their existing fast mapping and blending kernels.
+    const double precise_det = double(m.a) * m.d - double(m.b) * m.c;
+    const double precise_step_x = double(m.d) / impl->scale / precise_det;
+    const double precise_step_y = -double(m.b) / impl->scale / precise_det;
+    const double precise_u_scale = 1. / box.w, precise_v_scale = 1. / box.h;
+    const double base_x = (double(x0) + .5) / impl->scale - m.e;
     for (int y = y0; y < y1; ++y) {
-        float lx = lx_row, ly = ly_row;
-        lx_row += lx_dy;
-        ly_row += ly_dy;
+        const double base_y = (double(y) + .5) / impl->scale - m.f;
+        double lx = (double(m.d) * base_x - double(m.c) * base_y) / precise_det;
+        double ly = (double(m.a) * base_y - double(m.b) * base_x) / precise_det;
         for (int x = x0; x < x1; ++x) {
-            const float u = (lx - box.x) * u_scale;
-            const float v = (ly - box.y) * v_scale;
-            lx += lx_dx;
-            ly += ly_dx;
+            const double u = (lx - box.x) * precise_u_scale;
+            const double v = (ly - box.y) * precise_v_scale;
+            lx += precise_step_x;
+            ly += precise_step_y;
             if (u < 0.f || u >= 1.f || v < 0.f || v >= 1.f) continue;
 
-            const float fx = std::max(0.f, std::min(w_img - 1.0f, u * w_img - .5f));
-            const float fy = std::max(0.f, std::min(h_img - 1.0f, v * h_img - .5f));
+            const double fx = std::max(0., std::min(double(last_x), u * image.width - .5));
+            const double fy = std::max(0., std::min(double(last_y), v * image.height - .5));
             const int sx = int(fx), sy = int(fy);
             const int sx1 = std::min(sx + 1, last_x), sy1 = std::min(sy + 1, last_y);
-            const float dx = fx - float(sx), dy = fy - float(sy);
+            const float dx = float(fx - sx), dy = float(fy - sy);
             const uint8_t* r0 = image.pixels.data() + size_t(sy) * stride_px;
             const uint8_t* r1 = image.pixels.data() + size_t(sy1) * stride_px;
             const uint8_t* p00 = r0 + size_t(sx) * 4u;
@@ -15306,6 +15478,7 @@ Window::Window(const WindowConfig& cfg) : impl(new Impl()) {
         delete impl; impl = nullptr;
     });
     impl->cfg = cfg;
+    impl->cfg.font_path = detail::resolve_font_path(cfg.font_path);
     impl->theme = Theme::light();
     // 字体家族名先进主题，再交给后端建文本渲染器 —— 渲染器和主题必须用同一个
     // 名字，否则"量出来的宽度"和"画出来的字形"会来自两套字体。
@@ -15314,7 +15487,7 @@ Window::Window(const WindowConfig& cfg) : impl(new Impl()) {
     // 给了字体文件就以文件为准：从 `name` 表里读出家族名再排版。
     // 读不出来（文件不是字体 / 打不开）就算了，保留 font_family。
     if (!cfg.font_path.empty()) {
-        const std::string fam = detail::font_family_from_file(cfg.font_path);
+        const std::string fam = detail::font_family_from_file(impl->cfg.font_path);
         if (!fam.empty()) impl->theme.font_family = fam;
     }
     impl->ui.set_theme(impl->theme);
@@ -22209,52 +22382,76 @@ inline SystemIconMask load_system_icon(SystemIcon icon, int size) {
     SystemIconMask mask;
 #if defined(AINO_PLATFORM_WINDOWS)
     // 来自系统 Segoe Fluent Icons 字符表；Win10 回退到系统 Segoe MDL2 Assets。
-    static const wchar_t codes[] = {
-        0xE7C9, 0xE8D2, 0xEC12, 0xE9E9, 0xE8F9, 0xE700, 0xE787, 0xE790,
-        0xEA8F, 0xE8A9, 0xE9D9, 0xE895, 0xE7C3, 0xE99C, 0xE8FD, 0xE8C8,
-        0xE734, 0xE712, 0xE898, 0xE896, 0xE70F, 0xE74D, 0xE76B, 0xE76C,
-        0xE708, 0xE706, 0xE7F4, 0xE711, 0xE890, 0xE710, 0xE8B7, 0xE721,
-        0xE70D, 0xE70E, 0xE73E, 0xE738, 0xE713, 0xE701, 0xEB9F, 0xE946, 0xE7BA, 0xE716,
-        0xE768, 0xE769, 0xE892, 0xE893, 0xE8B1, 0xE8ED, 0xE8EE, 0xE916
-    };
+    static const wchar_t codes[] = {0xE7C9, 0xE8D2, 0xEC12, 0xE9E9, 0xE8F9, 0xE700, 0xE787, 0xE790, 0xEA8F,
+                                    0xE8A9, 0xE9D9, 0xE895, 0xE7C3, 0xE8A0, 0xE8FD, 0xE8C8, 0xE734, 0xE712,
+                                    0xE898, 0xE896, 0xE70F, 0xE74D, 0xE76B, 0xE76C, 0xE708, 0xE706, 0xE7F4,
+                                    0xE711, 0xE890, 0xE710, 0xE8B7, 0xE721, 0xE70D, 0xE70E, 0xE73E, 0xE738,
+                                    0xE713, 0xE701, 0xEB9F, 0xE946, 0xE7BA, 0xE716, 0xE768, 0xE769, 0xE892,
+                                    0xE893, 0xE8B1, 0xE8ED, 0xE8EE, 0xE916};
     static_assert(sizeof(codes) / sizeof(codes[0]) == size_t(SystemIcon::Count));
     const size_t index = size_t(icon);
     if (index >= sizeof(codes) / sizeof(codes[0])) return mask;
-    static const wchar_t* family = font_face_installed(L"Segoe Fluent Icons")
-        ? L"Segoe Fluent Icons" : L"Segoe MDL2 Assets";
+    // Register an installed icon file privately if its family is not exposed by
+    // the font mapper. Registration lives for the process and never edits the OS.
+    static const bool registered = [] {
+        const wchar_t* families[] = {L"Segoe Fluent Icons", L"Segoe MDL2 Assets"};
+        const char* files[] = {"SegoeIcons.ttf", "segmdl2.ttf"};
+        for (int i = 0; i < 2; ++i) {
+            if (font_face_installed(families[i]))
+                continue;
+            const std::string path = resolve_font_path(files[i]);
+            const auto wide = to_wide(path);
+            AddFontResourceExW(wide.c_str(), FR_PRIVATE, nullptr);
+        }
+        return true;
+    }();
+    (void)registered;
     HDC dc = CreateCompatibleDC(nullptr);
     if (!dc) return mask;
-    HFONT font = CreateFontW(-size, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-                            OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY,
-                            DEFAULT_PITCH, family);
-    if (!font) { DeleteDC(dc); return mask; }
-    const auto previous = SelectObject(dc, font);
-    WORD glyph_index = 0xffff;
-    GetGlyphIndicesW(dc, &codes[index], 1, &glyph_index, GGI_MARK_NONEXISTING_GLYPHS);
-    if (glyph_index != 0xffff) {
-        MAT2 identity{};
-        identity.eM11.value = identity.eM22.value = 1;
-        GLYPHMETRICS metrics{};
-        const DWORD bytes = GetGlyphOutlineW(dc, codes[index], GGO_GRAY8_BITMAP, &metrics, 0, nullptr,
-                                             &identity);
-        if (bytes != GDI_ERROR && bytes > 0) {
-            std::vector<uint8_t> bitmap(bytes);
-            if (GetGlyphOutlineW(dc, codes[index], GGO_GRAY8_BITMAP, &metrics, bytes, bitmap.data(),
-                                 &identity) != GDI_ERROR) {
-                mask.width = int(metrics.gmBlackBoxX);
-                mask.height = int(metrics.gmBlackBoxY);
-                mask.alpha.resize(size_t(mask.width) * mask.height);
-                const size_t stride = (size_t(mask.width) + 3) & ~size_t(3);
-                for (int y = 0; y < mask.height; ++y)
-                    for (int x = 0; x < mask.width; ++x)
-                        mask.alpha[size_t(y) * mask.width + x] = uint8_t(
-                            std::min(255u, unsigned(bitmap[size_t(y) * stride + x]) * 255u / 64u));
+    ScopeExit destroy_dc([&] {
+        DeleteDC(dc);
+    });
+    for (const wchar_t* family : {L"Segoe Fluent Icons", L"Segoe MDL2 Assets"}) {
+        if (!font_face_installed(family))
+            continue;
+        HFONT font =
+            CreateFontW(-size, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+                        CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, DEFAULT_PITCH, family);
+        if (!font)
+            continue;
+        const auto previous = SelectObject(dc, font);
+        WORD glyph_index = 0xffff;
+        const DWORD glyphs =
+            GetGlyphIndicesW(dc, &codes[index], 1, &glyph_index, GGI_MARK_NONEXISTING_GLYPHS);
+        if (glyphs != GDI_ERROR && glyph_index != 0xffff && glyph_index != 0) {
+            MAT2 identity{};
+            identity.eM11.value = identity.eM22.value = 1;
+            GLYPHMETRICS metrics{};
+            const DWORD bytes =
+                GetGlyphOutlineW(dc, codes[index], GGO_GRAY8_BITMAP, &metrics, 0, nullptr, &identity);
+            if (bytes != GDI_ERROR && bytes > 0) {
+                std::vector<uint8_t> bitmap(bytes);
+                if (GetGlyphOutlineW(dc, codes[index], GGO_GRAY8_BITMAP, &metrics, bytes, bitmap.data(),
+                                     &identity) != GDI_ERROR) {
+                    mask.width = int(metrics.gmBlackBoxX);
+                    mask.height = int(metrics.gmBlackBoxY);
+                    mask.alpha.resize(size_t(mask.width) * mask.height);
+                    const size_t stride = (size_t(mask.width) + 3) & ~size_t(3);
+                    for (int y = 0; y < mask.height; ++y)
+                        for (int x = 0; x < mask.width; ++x)
+                            mask.alpha[size_t(y) * mask.width + x] = uint8_t(
+                                std::min(255u, unsigned(bitmap[size_t(y) * stride + x]) * 255u / 64u));
+                }
             }
         }
+        SelectObject(dc, previous);
+        DeleteObject(font);
+        if (!mask.alpha.empty() && std::any_of(mask.alpha.begin(), mask.alpha.end(), [](uint8_t a) {
+                return a != 0;
+            }))
+            return mask;
+        mask = {};
     }
-    SelectObject(dc, previous);
-    DeleteObject(font);
-    DeleteDC(dc);
 #elif defined(AINO_PLATFORM_MACOS)
     // AppKit 只在主线程使用；图标取系统 SF Symbols，不捆绑第三方字体或仿绘路径。
     static const char* names[] = {
@@ -22525,15 +22722,37 @@ bool Ui::system_icon(SystemIcon icon, const Rect& box, const Color& color) {
     // 按线程缓存栅格化结果，复用时只混合像素；尺寸变化不保留系统 DC、字体或 NSImage。
     static thread_local std::unordered_map<uint64_t, detail::SystemIconMask> masks;
     static thread_local size_t mask_bytes = 0;
+    static thread_local std::unordered_map<uint64_t, std::chrono::steady_clock::time_point> failures;
 #ifdef AINO_PLATFORM_UNIX
     static thread_local std::string last_theme;
     const auto current_theme = detail::x11_effective_icon_theme();
-    if (last_theme != current_theme) { masks.clear(); mask_bytes = 0; last_theme = current_theme; }
+    if (last_theme != current_theme) {
+        masks.clear();
+        failures.clear();
+        mask_bytes = 0;
+        last_theme = current_theme;
+    }
 #endif
     if (size > 512 || size_t(icon) >= size_t(SystemIcon::Count)) return false;
     auto found = masks.find(key);
     if (found == masks.end()) {
+        const auto now = std::chrono::steady_clock::now();
+        auto failure = failures.find(key);
+        if (failure != failures.end() && now < failure->second)
+            return false;
         auto loaded = detail::load_system_icon(icon, size);
+        if (loaded.alpha.empty()) {
+            // Retry only on a future requested frame; no timer or idle wakeup.
+            // Do not cache an empty bitmap permanently after a transient failure.
+            if (failure == failures.end()) {
+                if (failures.size() >= 512)
+                    failures.erase(failures.begin());
+                std::fprintf(stderr, "[aino] System icon %u unavailable at %d px\n", unsigned(icon), size);
+            }
+            failures[key] = now + std::chrono::seconds(1);
+            return false;
+        }
+        failures.erase(key);
         const size_t cost = loaded.alpha.capacity();
         constexpr size_t budget = 8u << 20;
         while (!masks.empty() && (masks.size() >= 512 || mask_bytes + cost > budget)) {

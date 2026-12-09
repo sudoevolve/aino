@@ -302,6 +302,20 @@ Segoe UI，中文由系统字体链接兜底；Linux 使用 fontconfig 的 sans 
 macOS 使用 CoreText。`font_family_mono` 控制 `code_block` 和公开等宽绘图通道，
 不改变普通 label/table 的比例字体。
 
+`WindowConfig::font_path` 接受完整文件路径，也接受 `segoeui.ttf`、`Menlo.ttc`、
+`DejaVuSans.ttf` 等文件名：先查当前工作目录，再查以下常见目录；默认字体仍由系统匹配，
+不需要给正文硬编码某个文件。显式给出的目录不存在时不会换成另一个同名字体。
+
+| 系统 | 字体文件搜索目录 |
+| --- | --- |
+| Windows 10/11 | 系统 Windows 目录下的 `Fonts`；`%LOCALAPPDATA%/Microsoft/Windows/Fonts`；`%APPDATA%/Microsoft/Windows/Fonts` |
+| macOS | `~/Library/Fonts`、`/Library/Fonts`、`/System/Library/Fonts`、`/System/Library/Fonts/Supplemental`、`/Network/Library/Fonts` |
+| Linux | `$XDG_DATA_HOME/fonts`（默认 `~/.local/share/fonts`）、`~/.fonts`、`$XDG_DATA_DIRS` 下的 `fonts`（默认 `/usr/local/share/fonts` 与 `/usr/share/fonts`）；补充常见 `truetype`、`opentype`、`TTF`、`OTF`、Noto、DejaVu、Liberation、Ubuntu、WenQuanYi、Droid 等子目录 |
+
+Windows 路径支持 `%WINDIR%` 等环境变量；macOS/Linux 支持 `~/`。字体目录不做递归扫描，
+发行版自定义位置应提供完整路径。macOS 仍通过 CoreText、Linux 仍通过 fontconfig 处理默认家族及缺字回退；
+上述文件名查找不会自动安装字体，也不会把系统图标字体替换为正文。
+
 ### 3.5 自定义强调色
 
 ```cpp
