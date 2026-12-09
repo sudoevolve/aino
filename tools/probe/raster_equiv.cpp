@@ -234,7 +234,49 @@ static void test_image_transform() {
     }
 }
 
+static void test_line_scan() {
+    Buf reference(300, 180), actual(300, 180);
+    std::mt19937 random(518);
+    for (int i = 0; i < 300; ++i) {
+        reference.reset();
+        actual.reset();
+        const float x0 = float(int(random() % 500) - 100) + .25f;
+        const float y0 = float(int(random() % 350) - 80) + .5f;
+        const float x1 = i % 8 == 0 ? x0 : float(int(random() % 500) - 100) + .75f;
+        const float y1 = i % 7 == 0 ? y0 : float(int(random() % 350) - 80) + .125f;
+        const float width = i % 10 == 0 ? 0.f : float(random() % 120) / 10;
+        const Color color(20, 120, 200, i % 2 ? 117 : 255);
+        if (i % 3 == 0) {
+            reference.cv.set_clip(30, 22, 240, 130);
+            actual.cv.set_clip(30, 22, 240, 130);
+        } else {
+            reference.cv.clear_clip();
+            actual.cv.clear_clip();
+        }
+        const float half = std::max(width, .5f) * .5f, extent = half + .5f;
+        const int left = std::max(0, int(std::floor(std::min(x0, x1) - extent)));
+        const int right = std::min(reference.cv.w, int(std::ceil(std::max(x0, x1) + extent)));
+        const int top = std::max(0, int(std::floor(std::min(y0, y1) - extent)));
+        const int bottom = std::min(reference.cv.h, int(std::ceil(std::max(y0, y1) + extent)));
+        const float dx = x1 - x0, dy = y1 - y0, length2 = dx * dx + dy * dy;
+        for (int y = top; y < bottom; ++y)
+            for (int x = left; x < right; ++x) {
+                const float px = x + .5f, py = y + .5f;
+                const float t =
+                    length2 > .0001f ? clampf(((px - x0) * dx + (py - y0) * dy) / length2, 0.f, 1.f) : 0;
+                const float qx = x0 + dx * t, qy = y0 + dy * t;
+                const float coverage =
+                    clampf(half + .5f - std::sqrt((px - qx) * (px - qx) + (py - qy) * (py - qy)), 0.f, 1.f);
+                if (coverage > .0005f)
+                    reference.cv.blend(x, y, color, coverage);
+            }
+        raster_line(actual.cv, x0, y0, x1, y1, color, width);
+        compare("line scan and clip", reference.cv, actual.cv, 300, 180);
+    }
+}
+
 int main() {
+    test_line_scan();
     test_image_transform();
     const int W = 140, H = 90;
     Buf A(W, H), B(W, H);

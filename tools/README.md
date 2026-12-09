@@ -16,7 +16,7 @@ IME、窗口配置与画廊实窗检查；`--build-dir` / `--config` 指定候�
 | Wayland 协议 | `generate_wayland_protocols.py` | 从系统 XML 更新头文件内 ABI 与许可；只在升级协议时运行，普通构建不需要 |
 | 功能回归 | `regress.py --full`、CTest | CTest 是核心注册来源；Python 追加 Windows 专项检查，两个实窗脚本使用同一候选画廊 |
 | 布局/截图 | `verify_gallery.py`、`verify_render.py` | Windows 桌面及实际像素验证；不能用测量结果替代截图 |
-| 性能 | `perf_gallery.py`、`perf_bench.py` | 进程 CPU、内存和真实交互采样；测量口径见 `docs/wiki/10-performance.md` |
+| 性能 | `perf_stress.py`、`perf_gallery.py`、`perf_bench.py` | 成规模负载、CPU、工作集/私有内存和交互采样；测量口径见 `docs/wiki/10-performance.md` |
 | 专项探针 | `probe/` | 自动断言、历史复现和字体/IME 诊断并存；GUI 探针需要相应桌面环境 |
 | 合成等价性 | `probe/shadow_mask_probe.cpp`、`probe/icon_mask_probe.cpp` | 投影掩膜缓存（≤1 LSB）与图标整行合成（逐字节）的前后对照，已进 CTest |
 
@@ -42,6 +42,35 @@ Python 脚本建议使用 Python 3.10+。进程采样额外安装 `python -m pip
    不是回归门禁；改动核心代码时不需要运行它们。
 
 新增探针时请说明属于哪一类，并避免把第 3 类当成第 1 类来依赖。
+
+## 成规模性能采样
+
+`probe/perf_stress.cpp` 属于手动性能台架，不注册进 CTest。显式开展性能评估时运行，
+普通开发不自动执行，也不将环境相关的耗时阈值作为功能断言。
+
+```sh
+python tools/cl_one.py tools/probe/perf_stress.cpp build/performance/perf_stress.exe
+python tools/perf_stress.py --exe build/performance/perf_stress.exe --out build/performance
+python tools/perf_stress.py --exe build/performance/perf_stress.exe --suite interaction --only list_virtual --counts 100000 --modes scroll --duration 60 --repeat 1
+```
+
+台架需要 Windows 交互桌面及 `psutil`，采样时串行占用可见窗口并移动真实指针，结束后恢复指针位置。
+采样期间请避免操作其它窗口；遮挡或窗口不在桌面上会记为未测得。不要并行运行其它性能台架或编译任务。
+支持 `--suite render|interaction|extended|all`、`--only`、`--counts`、`--modes`、`--duration`、`--repeat`。
+`extended` 补充填充面积、长斜线、背景模糊、图像采样及按需生成列表文字；
+`--header` 用于隔离实验时记录实际编译头文件的 SHA-256。
+
+每次运行建立独立目录，保留逐工况 JSON、日志和总表 `results.json`。
+目录使用微秒时间戳；同一工况输出或 `.start/.ready/.go` 握手文件已存在时会拒绝复用，
+避免陈旧握手把预热帧混入采样。请保留失败现场并另开一轮，勿清理后覆盖原始记录。
+默认三轮，逐轮轮换工况顺序，不取最快轮替代其余结果。同步渲染预热 20 帧，采样至少 3 秒且不少于 120 帧；
+交互使用正常事件循环，预热后握手并默认采样 6 秒。`render` 的倒数不代表显示刷新率。
+`draw` 只含绘制回调；`render` 包含帧开始/结束与同步上屏；`interval` 含调度等待。
+交互起点强制的一帧计入 `frames`，因此静置 `frames=1` 表示起点后没有额外重绘。
+
+CPU 同时给出单逻辑核与整机口径；内存每约 50 ms 采样工作集、私有提交、进程历史峰值、句柄、GDI/USER 对象。
+`event_to_draw` 是最新投递标记到下一次绘制回调完成的时间，标记可合并，不能视作逐事件延迟或屏幕显示延迟。
+拖动、点击、输入和滚动的实际变化随结果记录；`interaction_effective=false` 的数据不能用来证明交互性能。
 
 官网/Wiki 使用 `python tools/build_site.py` 打包到 `build/site/`，只依赖 Python 标准库。
 本地预览直接启动静态服务器，不使用回归工具；打包与 GitHub Pages 发布方法见 [网站说明](../site/README.md)。

@@ -3575,17 +3575,17 @@ public:
      */
     void wake();
 
-    // 常驻动画（spinner / 光标闪烁 / hover 插值）的重绘帧率上限，默认 60fps。
+    // 动画重绘频率默认跟随所在显示器；取不到刷新率时回退到 60 Hz。
     // 软件光栅化下，一个"一直在动"的组件会让整窗每帧重画；窗口越大越贵。
     // 把它调到 30 或 20 能近乎线性地砍掉这部分 CPU（代价：动画略顿）。
     /**
      * @brief 设置持续动画的重绘频率上限。
-     * @param fps 目标上限，默认初值 60，设置时钳制到 1..240。
+     * @param fps 显式目标上限，钳制到 1..240；未调用时跟随显示器刷新率。
      * @note 同时重置移动反馈的上限；不会创建无条件绘制循环，仍按事件和动画需求排帧。
      */
     void set_anim_fps(float fps);
 
-    // 指针移动时的悬停反馈帧率上限，默认跟着 set_anim_fps（60fps）。
+    // 指针移动时的悬停反馈帧率上限，默认跟随显示器/动画频率。
     //
     // 注意"帧率"在这里的含义：aino 没有渲染循环，空闲时一帧都不画（0% CPU）。
     // 只有指针真的移动、而且**悬停目标变了**才会排帧 —— 在同一个按钮上抖鼠标
@@ -4160,6 +4160,39 @@ inline int utf8_grapheme_count(const std::string& text) { return GraphemeMap(tex
 inline size_t utf8_grapheme_byte_offset(const std::string& text, int unit) {
     return GraphemeMap(text).byte_offset(unit);
 }
+inline int local_grapheme_boundary(const std::string& text, int cp, int direction, bool round_up = false) {
+    // Newlines are mandatory grapheme boundaries. Build only the containing line,
+    // retaining the preceding CR/LF so previous/next at line boundaries stay exact.
+    size_t at = 0;
+    int actual = 0;
+    while (at < text.size() && actual < cp) {
+        uint32_t value;
+        at += size_t(utf8_decode_n(text.data() + at, text.size() - at, &value));
+        ++actual;
+    }
+    if (direction > 0 && cp < 0)
+        return 0;
+    if (direction < 0 && cp > actual)
+        return actual;
+    size_t first = at ? text.rfind('\n', at - 1) : std::string::npos;
+    if (first == std::string::npos)
+        first = 0;
+    else if (first && text[first - 1] == '\r')
+        --first;
+    size_t last = text.find('\n', at);
+    if (last == std::string::npos)
+        last = text.size();
+    else
+        ++last;
+    const std::string local = text.substr(first, last - first);
+    const int relative = utf8_count(local.substr(0, at - first));
+    const int base = actual - relative;
+    const GraphemeMap map(local);
+    return base + (direction < 0   ? map.previous_codepoint(relative)
+                   : direction > 0 ? map.next_codepoint(relative)
+                                   : map.snap_codepoint(relative, round_up));
+}
+
 /**
  * @brief 把码点位置吸附到字素边界。
  * @param text 有效 UTF-8 输入。
@@ -4169,7 +4202,7 @@ inline size_t utf8_grapheme_byte_offset(const std::string& text, int unit) {
  * @note 采用库内字素分段规则，覆盖常见组合字符、emoji ZWJ 与旗帜等；不承诺完整 Unicode 标准覆盖或双向文字视觉顺序。每次调用构建临时映射，避免在逐字符热循环中反复调用。
  */
 inline int utf8_snap_grapheme(const std::string& text, int cp, bool round_up = false) {
-    return GraphemeMap(text).snap_codepoint(cp, round_up);
+    return local_grapheme_boundary(text, cp, 0, round_up);
 }
 /**
  * @brief 取得前一个字素编辑边界。
@@ -4179,7 +4212,7 @@ inline int utf8_snap_grapheme(const std::string& text, int cp, bool round_up = f
  * @note 采用库内字素分段规则，覆盖常见组合字符、emoji ZWJ 与旗帜等；不承诺完整 Unicode 标准覆盖或双向文字视觉顺序。每次调用构建临时映射，避免在逐字符热循环中反复调用。
  */
 inline int utf8_previous_grapheme(const std::string& text, int cp) {
-    return GraphemeMap(text).previous_codepoint(cp);
+    return local_grapheme_boundary(text, cp, -1);
 }
 /**
  * @brief 取得后一个字素编辑边界。
@@ -4189,7 +4222,7 @@ inline int utf8_previous_grapheme(const std::string& text, int cp) {
  * @note 采用库内字素分段规则，覆盖常见组合字符、emoji ZWJ 与旗帜等；不承诺完整 Unicode 标准覆盖或双向文字视觉顺序。每次调用构建临时映射，避免在逐字符热循环中反复调用。
  */
 inline int utf8_next_grapheme(const std::string& text, int cp) {
-    return GraphemeMap(text).next_codepoint(cp);
+    return local_grapheme_boundary(text, cp, 1);
 }
 
 // -----------------------------------------------------------------------------
@@ -4726,7 +4759,7 @@ inline CornerGeo corner_geo(float R, float s) {
 }
 
 // 距顶部切边 v 处，边界离竖直切边的水平内缩量
-inline float corner_inset(float v, const CornerGeo& g) {
+inline float corner_inset_direct(float v, const CornerGeo& g) {
     if (v <= 0.0f) return g.p;
     if (v >= g.p)  return 0.0f;
     if (v <= g.v1) {
@@ -4761,6 +4794,31 @@ inline float corner_inset(float v, const CornerGeo& g) {
                   + 3.0f * mt * t * t * (g.p2x + g.d)
                   + t * t * t * 0.0f;
     return -x;
+}
+
+inline float corner_inset(float v, const CornerGeo& g) {
+    if (v <= 0.0f)
+        return g.p;
+    if (v >= g.p)
+        return 0.0f;
+    // Exact inputs/results, not a quantized LUT: preserve fractional edges.
+    struct Entry {
+        float v = 0, radius = 0, smooth = 0, result = 0;
+        bool valid = false;
+    };
+    static thread_local Entry entries[2048];
+    uint32_t a, b, c;
+    std::memcpy(&a, &v, 4);
+    std::memcpy(&b, &g.R, 4);
+    std::memcpy(&c, &g.s, 4);
+    uint32_t hash = (a * 0x9e3779b1u) ^ (b * 0x85ebca6bu) ^ (c * 0xc2b2ae35u);
+    hash ^= hash >> 16;
+    Entry& entry = entries[hash & 2047u];
+    if (entry.valid && entry.v == v && entry.radius == g.R && entry.smooth == g.s)
+        return entry.result;
+    const float result = corner_inset_direct(v, g);
+    entry = {v, g.R, g.s, result, true};
+    return result;
 }
 
 // 预计算好的圆角矩形几何（每帧每个矩形算一次，不要放进扫描线循环）
@@ -5359,10 +5417,31 @@ inline void raster_line(Canvas& cv, float x0, float y0, float x1, float y1, cons
     int bx1 = std::min(cv.w, int(std::ceil(std::max(x0, x1) + ex)));
     int by0 = std::max(0, int(std::floor(std::min(y0, y1) - ex)));
     int by1 = std::min(cv.h, int(std::ceil(std::max(y0, y1) + ex)));
+    if (cv.clipped) {
+        bx0 = std::max(bx0, cv.clip_x0);
+        bx1 = std::min(bx1, cv.clip_x1);
+        by0 = std::max(by0, cv.clip_y0);
+        by1 = std::min(by1, cv.clip_y1);
+    }
+    if (bx0 >= bx1 || by0 >= by1)
+        return;
     float dx = x1 - x0, dy = y1 - y0;
     float len2 = dx * dx + dy * dy;
+    const bool narrow_scan = std::fabs(dy) > 0.0001f;
+    const float row_span = narrow_scan ? ex * (1.0f + std::fabs(dx / dy)) + 1.5f : 0;
     for (int y = by0; y < by1; ++y) {
-        for (int x = bx0; x < bx1; ++x) {
+        // 长斜线的外接矩形可能覆盖整个窗口，但每条扫描线真正接近线段的
+        // 横向范围只有几像素。先求该行在线段上的中心和保守半宽，再进入
+        // 距离场；水平线仍退化为完整横向扫描，视觉和 AA 公式不变。
+        int row_x0 = bx0, row_x1 = bx1;
+        if (narrow_scan) {
+            const float pyc = float(y) + 0.5f;
+            const float t = clampf((pyc - y0) / dy, 0.0f, 1.0f);
+            const float cx = x0 + dx * t;
+            row_x0 = int(std::floor(clampf(cx - row_span, float(bx0), float(bx1))));
+            row_x1 = int(std::ceil(clampf(cx + row_span, float(bx0), float(bx1))));
+        }
+        for (int x = row_x0; x < row_x1; ++x) {
             float pxc = float(x) + 0.5f, pyc = float(y) + 0.5f;
             float t = len2 > 0.0001f ? clampf(((pxc - x0) * dx + (pyc - y0) * dy) / len2, 0.0f, 1.0f) : 0.0f;
             float qx = x0 + dx * t, qy = y0 + dy * t;
@@ -6377,6 +6456,8 @@ class DirectWriteTextRenderer : public GdiTextRenderer {
         std::string text;
         uint64_t format_key = 0;
         std::shared_ptr<IDWriteTextLayout> value;
+        std::list<uint64_t>::iterator recency;
+        uint64_t used = 0;
     };
     HMODULE module_ = nullptr;
     std::shared_ptr<IDWriteFactory> factory_;
@@ -6391,8 +6472,37 @@ class DirectWriteTextRenderer : public GdiTextRenderer {
     std::wstring family_, mono_, locale_;
     std::unordered_map<uint64_t, Format> formats_;
     std::unordered_map<uint64_t, Layout> layouts_;
+    std::list<uint64_t> layout_lru_;
     size_t layout_bytes_ = 0;
+    uint64_t layout_clock_ = 0;
+    struct PaintedText {
+        std::string text;
+        uint64_t format = 0;
+        Color color;
+        float phase_x = 0, phase_y = 0;
+        int w = 0, h = 0;
+        uint32_t background = 0;
+        uint64_t used = 0;
+        std::vector<uint8_t> pixels;
+    };
+    std::unordered_map<uint64_t, PaintedText> painted_;
+    uint64_t painted_seen_[1024]{};
+    size_t painted_bytes_ = 0;
+    uint64_t painted_clock_ = 0;
     int target_w_ = 0, target_h_ = 0;
+
+    static bool uniform_background(const Canvas& cv, int x, int y, int w, int h, uint32_t background) {
+        for (int j = 0; j < h; ++j) {
+            const auto* row = cv.px + size_t(y + j) * cv.stride + size_t(x) * 4;
+            for (int i = 0; i < w; ++i) {
+                uint32_t value;
+                std::memcpy(&value, row + size_t(i) * 4, 4);
+                if (value != background)
+                    return false;
+            }
+        }
+        return true;
+    }
 
     void set_fallback(IDWriteTextLayout* value) {
         IDWriteTextLayout2* advanced = nullptr;
@@ -6437,12 +6547,18 @@ class DirectWriteTextRenderer : public GdiTextRenderer {
     }
     std::shared_ptr<IDWriteTextLayout> layout(const std::string& text, float size, int weight, bool mono) {
         if (!factory_ || text.empty() || text.size() > size_t(0x7fffffff)) return {};
+        const uint64_t stamp = ++layout_clock_;
         const uint64_t fk = format_key(size, weight, mono);
         uint64_t key = 1469598103934665603ull ^ fk;
         for (uint8_t ch : text) { key ^= ch; key *= 1099511628211ull; }
         auto found = layouts_.find(key);
-        if (found != layouts_.end() && found->second.format_key == fk && found->second.text == text)
+        if (found != layouts_.end() && found->second.format_key == fk && found->second.text == text) {
+            if (layouts_.size() < 512) {
+                found->second.used = stamp;
+                layout_lru_.splice(layout_lru_.end(), layout_lru_, found->second.recency);
+            }
             return found->second.value;
+        }
         const Format fmt = format(size, weight, mono);
         if (!fmt.value) return {};
         const std::wstring wide = to_wide(text);
@@ -6458,14 +6574,24 @@ class DirectWriteTextRenderer : public GdiTextRenderer {
         raw->SetMaxWidth(std::max(1.f, metrics.widthIncludingTrailingWhitespace));
         raw->SetMaxHeight(std::max(1.f, metrics.height));
         if (text.size() <= 4096) {
+            if (layouts_.size() >= 512)
+                return value;
             // 限制缓存的条目数和 UTF-8 总量；编辑中的长文不会无限保留旧 layout。
-            while (!layouts_.empty() && (layouts_.size() >= 512 || layout_bytes_ + text.size() > 128 * 1024)) {
-                auto old = layouts_.begin(); layout_bytes_ -= old->second.text.size(); layouts_.erase(old);
+            while (!layouts_.empty() && layout_bytes_ + text.size() > 128 * 1024) {
+                auto old = layouts_.find(layout_lru_.front());
+                layout_bytes_ -= old->second.text.size();
+                layouts_.erase(old);
+                layout_lru_.pop_front();
             }
             found = layouts_.find(key);
-            if (found != layouts_.end()) { layout_bytes_ -= found->second.text.size(); layouts_.erase(found); }
+            if (found != layouts_.end()) {
+                layout_lru_.erase(found->second.recency);
+                layout_bytes_ -= found->second.text.size();
+                layouts_.erase(found);
+            }
             layout_bytes_ += text.size();
-            layouts_.emplace(key, Layout{text, fk, value});
+            layout_lru_.push_back(key);
+            layouts_.emplace(key, Layout{text, fk, value, std::prev(layout_lru_.end()), stamp});
         }
         return value;
     }
@@ -6511,12 +6637,70 @@ class DirectWriteTextRenderer : public GdiTextRenderer {
         if (visible.empty()) return true;
         const int x0 = int(std::floor(visible.x)), y0 = int(std::floor(visible.y));
         const int x1 = int(std::ceil(visible.right())), y1 = int(std::ceil(visible.bottom()));
+        // Keep the exact DirectWrite result on a verified uniform background.
+        // This is not an alpha-mask approximation: gamma/ClearType and fractional
+        // placement remain unchanged; gradients, images and rotated text use Draw.
+        const size_t pixel_bytes = size_t(x1 - x0) * size_t(y1 - y0) * 4;
+        uint32_t background = 0;
+        uint64_t paint_key = 1469598103934665603ull;
+        const uint64_t fk = format_key(size, weight, mono);
+        const float phase_x = x - x0, phase_y = y - y0;
+        // Once the bounded layout cache is saturated, the workload is likely
+        // high-cardinality text. Avoid scanning each glyph rectangle trying to
+        // build a much smaller bitmap cache for that larger working set.
+        const bool cacheable =
+            degrees == 0 && text.size() <= 4096 && pixel_bytes <= (64u << 10) && layouts_.size() < 512;
+        bool plain = false;
+        bool retain_paint = false;
+        auto hash = [](uint64_t seed, const void* data, size_t bytes) {
+            const auto* p = static_cast<const uint8_t*>(data);
+            for (size_t i = 0; i < bytes; ++i) {
+                seed ^= p[i];
+                seed *= 1099511628211ull;
+            }
+            return seed;
+        };
+        uint64_t paint_identity = hash(1469598103934665603ull, text.data(), text.size());
+        paint_identity = hash(paint_identity, &fk, sizeof(fk));
+        paint_identity = hash(paint_identity, &phase_x, sizeof(phase_x));
+        paint_identity = hash(paint_identity, &phase_y, sizeof(phase_y));
+        const int paint_w = x1 - x0, paint_h = y1 - y0;
+        paint_identity = hash(paint_identity, &paint_w, sizeof(paint_w));
+        paint_identity = hash(paint_identity, &paint_h, sizeof(paint_h));
+        const uint8_t paint_rgba[]{color.r, color.g, color.b, color.a};
+        paint_identity = hash(paint_identity, paint_rgba, sizeof(paint_rgba));
+        const size_t paint_slot = (paint_identity ^ (paint_identity >> 32)) & 1023u;
+        if (cacheable) {
+            std::memcpy(&background, cv.px + size_t(y0) * cv.stride + size_t(x0) * 4, 4);
+            plain = uniform_background(cv, x0, y0, paint_w, paint_h, background);
+        }
+        if (plain) {
+            paint_key = hash(paint_identity, &background, sizeof(background));
+            auto hit = painted_.find(paint_key);
+            if (hit != painted_.end()) {
+                auto& entry = hit->second;
+                if (entry.text == text && entry.format == fk && entry.phase_x == phase_x &&
+                    entry.phase_y == phase_y && entry.w == paint_w && entry.h == paint_h &&
+                    entry.background == background && entry.color.r == color.r && entry.color.g == color.g &&
+                    entry.color.b == color.b && entry.color.a == color.a) {
+                    entry.used = ++painted_clock_;
+                    for (int j = 0; j < paint_h; ++j)
+                        std::memcpy(cv.px + size_t(y0 + j) * cv.stride + size_t(x0) * 4,
+                                    entry.pixels.data() + size_t(j) * paint_w * 4, size_t(paint_w) * 4);
+                    return true;
+                }
+            }
+            // Admit only repeated paints. A stream of unique counters/log messages
+            // should not allocate and evict megabytes of single-use bitmaps.
+            auto& seen = painted_seen_[paint_slot];
+            retain_paint = seen == paint_key;
+            seen = paint_key;
+        }
         DIBSECTION dib{};
         if (!bitmap(std::min(4096, x1 - x0), std::min(512, y1 - y0), dib)) return false;
         Renderer renderer(target_.get(), params_.get(), RGB(color.r, color.g, color.b));
         // DirectWrite 在真实背景上应用系统 gamma、对比度和 ClearType 参数。
         // 不从黑底白字提取灰度掩膜，避免深浅主题使用同一掩膜导致笔画失真。
-        GdiFlush();
         auto row = [&](int index) {
             // BitmapRenderTarget 保证 top-down；GetObject 返回的 biHeight 仍可能为正。
             return static_cast<uint8_t*>(dib.dsBm.bmBits) + size_t(index) * dib.dsBm.bmWidthBytes;
@@ -6543,6 +6727,43 @@ class DirectWriteTextRenderer : public GdiTextRenderer {
                     dst[3] = 255;
                 }
             }
+        }
+        if (retain_paint) {
+            const size_t cost = pixel_bytes + text.size() + sizeof(PaintedText) + 64;
+            auto existing = painted_.find(paint_key);
+            if (existing != painted_.end()) {
+                painted_bytes_ -=
+                    existing->second.pixels.size() + existing->second.text.size() + sizeof(PaintedText) + 64;
+                painted_.erase(existing);
+            }
+        }
+        if (retain_paint) {
+            const size_t cost = pixel_bytes + text.size() + sizeof(PaintedText) + 64;
+            while (!painted_.empty() && (painted_bytes_ + cost > (2u << 20) || painted_.size() >= 256)) {
+                auto oldest = painted_.begin();
+                for (auto it = painted_.begin(); it != painted_.end(); ++it)
+                    if (it->second.used < oldest->second.used)
+                        oldest = it;
+                painted_bytes_ -=
+                    oldest->second.pixels.size() + oldest->second.text.size() + sizeof(PaintedText) + 64;
+                painted_.erase(oldest);
+            }
+            PaintedText entry;
+            entry.text = text;
+            entry.format = fk;
+            entry.color = color;
+            entry.phase_x = phase_x;
+            entry.phase_y = phase_y;
+            entry.w = x1 - x0;
+            entry.h = y1 - y0;
+            entry.background = background;
+            entry.used = ++painted_clock_;
+            entry.pixels.resize(pixel_bytes);
+            for (int j = 0; j < entry.h; ++j)
+                std::memcpy(entry.pixels.data() + size_t(j) * entry.w * 4,
+                            cv.px + size_t(y0 + j) * cv.stride + size_t(x0) * 4, size_t(entry.w) * 4);
+            painted_bytes_ += cost;
+            painted_.emplace(paint_key, std::move(entry));
         }
         return true;
     }
@@ -6620,7 +6841,15 @@ public:
         }
     }
     void release() override {
-        layouts_.clear(); formats_.clear(); layout_bytes_ = 0;
+        painted_.clear();
+        painted_bytes_ = 0;
+        painted_clock_ = 0;
+        std::fill(std::begin(painted_seen_), std::end(painted_seen_), uint64_t(0));
+        layouts_.clear();
+        layout_lru_.clear();
+        layout_clock_ = 0;
+        formats_.clear();
+        layout_bytes_ = 0;
         target_.reset(); target_w_ = target_h_ = 0;
         collection_.reset();
         if (loader_registered_ && factory_) factory_->UnregisterFontCollectionLoader(&loader_);
@@ -7928,7 +8157,12 @@ inline float animate_value(Ui::Impl* im, uint64_t id, float target, float speed 
         const float* found = im->anim.peek(id);
         return found ? *found : target;
     }
-    float& cur = im->anim[id];
+    float* existing = im->anim.get_if(id);
+    // A never-hovered/never-pressed widget needs no retained zero-valued node.
+    // Existing nodes keep their identity, interpolation and owner lifetime.
+    if (!existing && target == 0.0f)
+        return 0.0f;
+    float& cur = existing ? *existing : im->anim[id];
     float d = target - cur;
     if (std::fabs(d) < 0.0015f) {
         if (cur != target) { cur = target; if (im->request_repaint) im->request_repaint(); }
@@ -9167,13 +9401,13 @@ void Ui::draw_text(const std::string& text, const Rect& box, const Color& c, con
     const float fs = st.font_size > 0.0f ? st.font_size : impl->theme.font_size;
     const int weight = st.font_weight > 0 ? st.font_weight : 400;
     const float pfs = impl->px(fs) * tscale;      // 字体随变换缩放（不是把位图拉大）
-    const float lh = impl->text->line_height(pfs, weight);
     const Rect pb = impl->xf_phys(box);
 
     // 文字裁剪到自身布局区域，防止内容越过容器边界。
     Rect clip = impl->effective_clip;
     clip = clip.w >= 0.0f ? clip.intersect(pb) : pb;
     if (clip.w <= 0.0f || clip.h <= 0.0f) return;
+    const float lh = impl->text->line_height(pfs, weight);
 
     // 逻辑单位换算（旋转路径里按逻辑坐标定位，再映射中心点）
     const float inv = 1.0f / std::max(impl->scale * tscale, 0.0001f);
@@ -9835,6 +10069,12 @@ inline EditSelection edit_selection(const std::string& text, int& caret, int& an
     return {anchor < 0 ? caret : std::min(caret, anchor),
             anchor < 0 ? caret : std::max(caret, anchor)};
 }
+inline EditSelection edit_selection_count(int count, int& caret, int& anchor) {
+    caret = clampi(caret, 0, count);
+    if (anchor >= 0)
+        anchor = clampi(anchor, 0, count);
+    return {anchor < 0 ? caret : std::min(caret, anchor), anchor < 0 ? caret : std::max(caret, anchor)};
+}
 inline void edit_erase(std::string& text, int first, int last, int& caret, int& anchor) {
     const int count = utf8_count(text);
     first = clampi(first, 0, count);
@@ -10388,6 +10628,16 @@ bool Ui::button(const std::string& text, const Rect& box, const Style& st) {
     const float t_hover = detail::animate_value(impl, id * 31u + 1u, in.hovered ? 1.0f : 0.0f, 18.0f);
     const float t_press = detail::animate_value(impl, id * 31u + 2u, (in.held && in.hovered) ? 1.0f : 0.0f, 34.0f);
 
+    // Focus rings extend 3.5pt outside the box; explicit borders may extend
+    // farther. Cull the complete painted footprint, preserving focus changes.
+    const float outset = std::max(4.f, std::max(0.f, s.border_width) * .5f + 1.f);
+    if (!impl->measure_on && impl->canvas && impl->effective_clip.w >= 0 &&
+        impl->xf_phys(box.expand(outset)).intersect(impl->effective_clip).empty()) {
+        if (in.pressed)
+            detail::grab_focus(impl, id);
+        return in.clicked && enabled;
+    }
+
     detail::Skin sk = detail::make_skin(impl->theme, s, Style::Default, impl->theme.radius);
 
     Rect r = box;
@@ -10607,9 +10857,16 @@ bool Ui::input(std::string* value, const Rect& box, const Style& st) {
 
         int sel_from = 0, sel_to = 0;
         bool has_sel = false;
+        bool selection_count_dirty = false;
         auto refresh_selection = [&] {
-            const auto selection = detail::edit_selection(*value, impl->caret, impl->sel_anchor, n_cp);
-            sel_from = selection.first; sel_to = selection.last; has_sel = selection.any();
+            if (selection_count_dirty) {
+                n_cp = utf8_count(*value);
+                selection_count_dirty = false;
+            }
+            const auto selection = detail::edit_selection_count(n_cp, impl->caret, impl->sel_anchor);
+            sel_from = selection.first;
+            sel_to = selection.last;
+            has_sel = selection.any();
         };
         refresh_selection();
 
@@ -10617,6 +10874,7 @@ bool Ui::input(std::string* value, const Rect& box, const Style& st) {
             refresh_selection();
             if (!has_sel) return false;
             detail::edit_erase(*value, sel_from, sel_to, impl->caret, impl->sel_anchor);
+            selection_count_dirty = true;
             refresh_selection();
             changed = true;
             return true;
@@ -10641,6 +10899,7 @@ bool Ui::input(std::string* value, const Rect& box, const Style& st) {
             } else if (!delete_selection() && impl->caret > 0) {
                 const int from = utf8_previous_grapheme(*value, impl->caret);
                 detail::edit_erase(*value, from, impl->caret, impl->caret, impl->sel_anchor);
+                selection_count_dirty = true;
                 changed = true;
             }
         }
@@ -10653,6 +10912,7 @@ bool Ui::input(std::string* value, const Rect& box, const Style& st) {
                     : utf8_next_grapheme(*value, impl->caret);
                 if (to > impl->caret) {
                     detail::edit_erase(*value, impl->caret, to, impl->caret, impl->sel_anchor);
+                    selection_count_dirty = true;
                     changed = true;
                 }
             }
@@ -10730,6 +10990,7 @@ bool Ui::input(std::string* value, const Rect& box, const Style& st) {
             if (!filtered.empty()) {
                 edit_kind = detail::EDIT_OTHER;
                 detail::edit_insert(*value, filtered, impl->caret, impl->sel_anchor);
+                selection_count_dirty = true;
                 refresh_selection();
                 changed = true;
             }
@@ -10746,6 +11007,7 @@ bool Ui::input(std::string* value, const Rect& box, const Style& st) {
             if (!filtered.empty()) {
                 edit_kind = detail::EDIT_TYPE;
                 detail::edit_insert(*value, filtered, impl->caret, impl->sel_anchor);
+                selection_count_dirty = true;
                 refresh_selection();
                 impl->caret_blink = 0.0f;
                 changed = true;
@@ -11620,17 +11882,6 @@ bool Ui::textarea(std::string* value, const Rect& box, const Style& st) {
     if (focused && impl->input.pressed[0] && !in.hovered) { detail::drop_focus(impl); focused = false; }
     if (in.pressed) { detail::grab_focus(impl, id); focused = true; }
 
-    auto split_lines = [](const std::string& s) {
-        std::vector<std::string> out;
-        std::string cur;
-        for (char ch : s) {
-            if (ch == '\n') { out.push_back(cur); cur.clear(); }
-            else cur.push_back(ch);
-        }
-        out.push_back(cur);            // 末尾的 '\n' 也算一个空行
-        return out;
-    };
-
     // ---- 切行 + 每行码点数 + 行首 caret 偏移 ----
     // 三者都只由全文决定，所以一起缓存：光标闪烁期间每帧都要重画，而大文档
     // 静止时内容一个字节都没变 —— 切一遍是 O(全文) 加每行一次分配，白付。
@@ -11655,30 +11906,55 @@ bool Ui::textarea(std::string* value, const Rect& box, const Style& st) {
     // 重建（或重建后写回缓存）。原地赋值：下面所有 lambda 都按引用捕获
     // lines / cps_n / cp_base，重建后引用仍然有效。
     auto rebuild_lines = [&]() {
-        std::vector<std::string> nl = split_lines(*value);
-        std::vector<int> nc(nl.size()), nb(nl.size());
+        if (tc && tc->src == *value)
+            return;
+        auto& nl = tc ? tc->lines : lines_local;
+        auto& nc = tc ? tc->cps_n : cps_local;
+        auto& nb = tc ? tc->cp_base : base_local;
+        // Reuse line strings and index storage. Ordinary edits change one line;
+        // unchanged lines retain both their allocation and codepoint count.
+        size_t begin = 0, line = 0;
         int acc = 0;
-        for (size_t i = 0; i < nl.size(); ++i) {
-            nc[i] = utf8_count(nl[i]);
-            nb[i] = acc;
-            acc += nc[i] + 1;           // +1 吃掉换行符
+        for (;;) {
+            const size_t end = value->find('\n', begin);
+            const size_t length = (end == std::string::npos ? value->size() : end) - begin;
+            const bool added = line >= nl.size();
+            if (added) {
+                nl.emplace_back();
+                nc.push_back(0);
+                nb.push_back(0);
+            }
+            if (added || nl[line].size() != length || value->compare(begin, length, nl[line]) != 0) {
+                nl[line].assign(*value, begin, length);
+                nc[line] = utf8_count(nl[line]);
+            }
+            nb[line] = acc;
+            acc += nc[line] + 1;
+            ++line;
+            if (end == std::string::npos)
+                break;
+            begin = end + 1;
         }
+        nl.resize(line);
+        nc.resize(line);
+        nb.resize(line);
         if (tc) {
             tc->src = *value;
-            tc->lines = std::move(nl);
-            tc->cps_n = std::move(nc);
-            tc->cp_base = std::move(nb);
             if (tc->bytes() > text_budget) {
                 discard_text_cache = true;
-            } else impl->text_lines.trim_bytes(text_budget, id,
-                [](const Impl::TextLines& entry) { return entry.bytes(); },
-                [](const Impl::TextLines& entry) { return entry.used; });
-            // 数据搬进缓存后局部向量是空的，指针必须跟着改过去。
-            lines_p = &tc->lines; cps_p = &tc->cps_n; base_p = &tc->cp_base;
-        } else {
-            lines_local = std::move(nl);
-            cps_local = std::move(nc);
-            base_local = std::move(nb);
+            } else
+                impl->text_lines.trim_bytes(
+                    text_budget, id,
+                    [](const Impl::TextLines& entry) {
+                        return entry.bytes();
+                    },
+                    [](const Impl::TextLines& entry) {
+                        return entry.used;
+                    });
+            // 首次构建和后续编辑都复用拥有者的行缓存。
+            lines_p = &tc->lines;
+            cps_p = &tc->cps_n;
+            base_p = &tc->cp_base;
         }
     };
 
@@ -11785,9 +12061,16 @@ bool Ui::textarea(std::string* value, const Rect& box, const Style& st) {
 
         int sel_from = 0, sel_to = 0;
         bool has_sel = false;
+        bool selection_count_dirty = false;
         auto refresh_selection = [&] {
-            const auto selection = detail::edit_selection(*value, impl->caret, impl->sel_anchor, n_cp);
-            sel_from = selection.first; sel_to = selection.last; has_sel = selection.any();
+            if (selection_count_dirty) {
+                n_cp = utf8_count(*value);
+                selection_count_dirty = false;
+            }
+            const auto selection = detail::edit_selection_count(n_cp, impl->caret, impl->sel_anchor);
+            sel_from = selection.first;
+            sel_to = selection.last;
+            has_sel = selection.any();
         };
         refresh_selection();
 
@@ -11795,12 +12078,14 @@ bool Ui::textarea(std::string* value, const Rect& box, const Style& st) {
             refresh_selection();
             if (!has_sel) return false;
             detail::edit_erase(*value, sel_from, sel_to, impl->caret, impl->sel_anchor);
+            selection_count_dirty = true;
             refresh_selection();
             changed = true;
             return true;
         };
         auto insert_text = [&](const std::string& ins) {
             detail::edit_insert(*value, ins, impl->caret, impl->sel_anchor);
+            selection_count_dirty = true;
             refresh_selection();
             impl->caret_blink = 0.0f;
             changed = true;
@@ -11824,6 +12109,7 @@ bool Ui::textarea(std::string* value, const Rect& box, const Style& st) {
             } else if (!delete_sel() && impl->caret > 0) {
                 const int from = utf8_previous_grapheme(*value, impl->caret);
                 detail::edit_erase(*value, from, impl->caret, impl->caret, impl->sel_anchor);
+                selection_count_dirty = true;
                 changed = true;
             }
         }
@@ -11836,6 +12122,7 @@ bool Ui::textarea(std::string* value, const Rect& box, const Style& st) {
                 const int to = utf8_next_grapheme(*value, impl->caret);
                 if (to > impl->caret) {
                     detail::edit_erase(*value, impl->caret, to, impl->caret, impl->sel_anchor);
+                    selection_count_dirty = true;
                     changed = true;
                 }
             }
@@ -14907,17 +15194,36 @@ struct Window::Impl {
     std::atomic<bool> running{true};
     detail::WakeSignal wake_signal;
     bool need_frame = true;
-    // 上一帧的时刻（毫秒）。每窗口独立 —— 见 render() 里的说明。
-    uint64_t last_frame_ms = 0;
+    // Per-window high-resolution animation clock, independent of wakeup timers.
+    std::chrono::steady_clock::time_point last_frame_at{};
+    float frame_delta() {
+        const auto now = std::chrono::steady_clock::now();
+        const float delta = last_frame_at.time_since_epoch().count()
+                                ? std::chrono::duration<float>(now - last_frame_at).count()
+                                : 1.f / 60;
+        last_frame_at = now;
+        return delta;
+    }
     std::chrono::steady_clock::time_point next_frame_at{};
     // 组件请求的连续重绘单独节流，避免动画令主循环忙等。
     bool self_repaint = false;
-    // 连续动画的重绘预算（毫秒/帧）。默认 16ms ≈ 60fps；调大可显著降低
-    // spinner / 光标闪烁这类常驻动画的 CPU（代价是动画帧率下降）。
-    uint32_t anim_budget_ms = 16;
-    // 仅由悬停变化触发的帧按 move_budget_ms 合并；拖动、点击与键盘输入不受此预算限制。
+    // 连续动画的重绘预算（微秒/帧）。默认 60 Hz；Windows 创建窗口后会按当前
+    // 显示器的实际刷新率重设（例如 120 Hz ≈ 8333µs），避免 16ms 固定节流让高刷屏丢帧。
+    uint32_t anim_budget_us = 16667;
+    bool anim_fps_explicit = false;
+    bool move_fps_explicit = false;
+    void display_refresh(double hz) {
+        if (!std::isfinite(hz) || hz < 24 || hz > 1000)
+            return;
+        const auto period = std::max(1u, uint32_t(1000000.0 / hz + .5));
+        if (!anim_fps_explicit)
+            anim_budget_us = period;
+        if (!move_fps_explicit)
+            move_budget_us = anim_budget_us;
+    }
+    // 仅由悬停变化触发的帧按 move_budget_us 合并；拖动、点击与键盘输入不受此预算限制。
     bool move_only = false;
-    uint32_t move_budget_ms = 16;
+    uint32_t move_budget_us = 16667;
     // 关掉"同一控件内移动不重绘"的优化。只有一种应用需要：
     // 帧回调里画了跟着指针跑的东西（自定义准星、拖影），又不经过任何控件。
     bool hover_skip = true;
@@ -15124,18 +15430,22 @@ void  Window::request_repaint() {
 }
 
 void  Window::set_anim_fps(float fps) {
+    if (!std::isfinite(fps))
+        return;
     if (fps < 1.0f) fps = 1.0f;
     if (fps > 240.0f) fps = 240.0f;
-    impl->anim_budget_ms = uint32_t(1000.0f / fps + 0.5f);
-    if (impl->anim_budget_ms < 1) impl->anim_budget_ms = 1;
-    impl->move_budget_ms = impl->anim_budget_ms;
+    impl->anim_budget_us = std::max(1u, uint32_t(1000000.0f / fps + 0.5f));
+    impl->move_budget_us = impl->anim_budget_us;
+    impl->anim_fps_explicit = impl->move_fps_explicit = true;
 }
 
 void  Window::set_move_fps(float fps) {
+    if (!std::isfinite(fps))
+        return;
     if (fps < 1.0f) fps = 1.0f;
     if (fps > 240.0f) fps = 240.0f;
-    impl->move_budget_ms = uint32_t(1000.0f / fps + 0.5f);
-    if (impl->move_budget_ms < 1) impl->move_budget_ms = 1;
+    impl->move_budget_us = std::max(1u, uint32_t(1000000.0f / fps + 0.5f));
+    impl->move_fps_explicit = true;
 }
 
 void  Window::set_hover_skip(bool on) { impl->hover_skip = on; }
@@ -15180,6 +15490,8 @@ inline Fn dll_proc(HMODULE module, const char* name) {
 struct Win32State {
     Window::Impl* owner = nullptr;
     HWND hwnd = nullptr;
+    HMONITOR refresh_monitor = nullptr;
+    bool refresh_dirty = true;
     HICON icon_big = nullptr, icon_small = nullptr;
     std::wstring icon_path;
     std::wstring private_font_path;
@@ -15627,6 +15939,15 @@ inline LRESULT CALLBACK win_proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0;
     }
 
+    case WM_WINDOWPOSCHANGED:
+        if (s->refresh_monitor != MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST))
+            s->refresh_dirty = true;
+        break;
+    case WM_DISPLAYCHANGE:
+        s->refresh_dirty = true;
+        s->owner->need_frame = true;
+        break;
+
     case WM_MOUSEMOVE: {
         s->mx = float(GET_X_LPARAM(l));
         s->my = float(GET_Y_LPARAM(l));
@@ -15650,7 +15971,7 @@ inline LRESULT CALLBACK win_proc(HWND h, UINT m, WPARAM w, LPARAM l) {
             return 0;
         }
         s->owner->need_frame = true;
-        s->owner->move_only = true;      // 只有指针移动触发（预算见 move_budget_ms）
+        s->owner->move_only = true; // 只有指针移动触发（预算见 move_budget_us）
         return 0;
     }
 
@@ -15834,6 +16155,8 @@ inline LRESULT CALLBACK win_proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     return dw;
 }
 
+inline uint32_t win_refresh_budget_us(HWND hwnd);
+
 inline void w32_create(Window* self, const WindowConfig& cfg) {
     Window::Impl* o = self->impl;
     const int w = cfg.width > 0 ? cfg.width : 880;
@@ -15907,6 +16230,9 @@ inline void w32_create(Window* self, const WindowConfig& cfg) {
     }
 
     o->scale = float(win_dpi_of(hwnd)) / 96.0f;
+    o->display_refresh(1000000.0 / detail::win_refresh_budget_us(hwnd));
+    s->refresh_monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    s->refresh_dirty = false;
     win_size_hints(s, style, win_dpi_of(hwnd));
 
     // 内嵌资源与显式 .ico 都按当前窗口 DPI 分别设置大小图标。
@@ -16006,6 +16332,19 @@ inline uint64_t win_ticks_us() {
     return uint64_t(double(c.QuadPart) * 1e6 / double(freq.QuadPart));
 }
 
+inline uint32_t win_refresh_budget_us(HWND hwnd) {
+    HMONITOR monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    MONITORINFOEXW info{};
+    info.cbSize = sizeof(info);
+    DEVMODEW mode{};
+    mode.dmSize = sizeof(mode);
+    if (monitor && GetMonitorInfoW(monitor, &info) &&
+        EnumDisplaySettingsW(info.szDevice, ENUM_CURRENT_SETTINGS, &mode) && mode.dmDisplayFrequency >= 24 &&
+        mode.dmDisplayFrequency <= 1000)
+        return std::max(1u, uint32_t(1000000.0 / mode.dmDisplayFrequency + .5));
+    return 16667;
+}
+
 // 高精度睡眠。
 //
 // Sleep 的实际等待时间受系统时钟粒度影响，不适合补足短帧预算。
@@ -16021,9 +16360,11 @@ struct WinPreciseTimer {
         if (!h) h = CreateWaitableTimerW(nullptr, FALSE, nullptr);
     }
     ~WinPreciseTimer() { if (h) CloseHandle(h); }
-    HANDLE arm_ms(int milliseconds) {
-        if (!h || milliseconds <= 0) return nullptr;
-        LARGE_INTEGER due{}; due.QuadPart = -LONGLONG(milliseconds) * 10000;
+    HANDLE arm_us(int64_t microseconds) {
+        if (!h || microseconds <= 0)
+            return nullptr;
+        LARGE_INTEGER due{};
+        due.QuadPart = -LONGLONG(microseconds) * 10;
         return SetWaitableTimer(h, &due, 0, nullptr, nullptr, FALSE) ? h : nullptr;
     }
 };
@@ -16043,12 +16384,12 @@ inline void win_frame_log(Window::Impl* o, uint64_t render_us) {
         std::FILE* out = o->frame_log_out ? o->frame_log_out.get() : stderr;
         const double n = double(o->frame_log_n);
         std::fprintf(out,
-            "[aino] 60 帧  渲染均 %.2f ms  最差 %.2f ms  (预算 %.0f ms)\n"
-            "        取输入 %.2f | 绘制 %.2f | 收尾 %.2f | 上屏 %.2f  (ms)\n",
-            double(o->frame_log_sum) / n / 1000.0, double(o->frame_log_worst) / 1000.0,
-            double(o->anim_budget_ms),
-            double(o->t_feed) / n / 1000.0, double(o->t_cb) / n / 1000.0,
-            double(o->t_end) / n / 1000.0, double(o->t_present) / n / 1000.0);
+                     "[aino] 60 帧  渲染均 %.2f ms  最差 %.2f ms  (预算 %.0f ms)\n"
+                     "        取输入 %.2f | 绘制 %.2f | 收尾 %.2f | 上屏 %.2f  (ms)\n",
+                     double(o->frame_log_sum) / n / 1000.0, double(o->frame_log_worst) / 1000.0,
+                     double(o->anim_budget_us) / 1000.0, double(o->t_feed) / n / 1000.0,
+                     double(o->t_cb) / n / 1000.0, double(o->t_end) / n / 1000.0,
+                     double(o->t_present) / n / 1000.0);
         if (o->ui.impl->prof_on) {
             // 分项。注意 draw_text 内部会调 fill_rect（下划线、底色），所以 fill
             // 里含着一部分文字时间；看"谁是大头"足够，别当严格互斥的分解看。
@@ -16105,6 +16446,12 @@ bool Window::poll() {
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
+    if (s->refresh_dirty) {
+        o->display_refresh(1000000.0 / detail::win_refresh_budget_us(s->hwnd));
+        s->refresh_monitor = MonitorFromWindow(s->hwnd, MONITOR_DEFAULTTONEAREST);
+        s->refresh_dirty = false;
+        o->next_frame_at = {};
+    }
     return o->running;
 }
 
@@ -16118,13 +16465,11 @@ void Window::render() {
     // 帧间隔基准必须是**每个窗口自己的**。写成函数内 static 时，两个窗口在同一
     // 进程里会轮流改写它：A 画完置为 t，B 紧接着画 → dt ≈ 0；再下一次 A 的 dt
     // 变成两帧之和。表现是子窗口的 spinner / 光标闪烁顿得没有规律。
-    uint64_t now = detail::win_ticks_ms();
-    float dt = o->last_frame_ms ? float(now - o->last_frame_ms) / 1000.0f : (1.0f / 60.0f);
+    float dt = o->frame_delta();
     if (dt > 0.25f) {
         o->ui.impl->caret_blink += dt - 0.25f; // 闪烁按真实时间推进，动画仍限制大步长。
         dt = 0.25f;
     }
-    o->last_frame_ms = now;
 
     const bool prof = o->frame_log;
     uint64_t p0 = prof ? detail::win_ticks_us() : 0;
@@ -17771,6 +18116,96 @@ inline void x11_refresh_scale(X11State* s) {
     o->need_frame = true;
 }
 
+inline double x11_display_refresh(Display* display, ::Window window) {
+    // Runtime RandR ABI keeps the single-header library free of a link-time
+    // libXrandr dependency. Query only at creation/configuration, never at idle.
+    struct Mode {
+        XID id;
+        unsigned int width, height;
+        unsigned long dot_clock;
+        unsigned int h_start, h_end, h_total, h_skew, v_start, v_end, v_total;
+        char* name;
+        unsigned int name_length;
+        unsigned long flags;
+    };
+    struct Resources {
+        Time timestamp, config_timestamp;
+        int ncrtc;
+        XID* crtcs;
+        int noutput;
+        XID* outputs;
+        int nmode;
+        Mode* modes;
+    };
+    struct Crtc {
+        Time timestamp;
+        int x, y;
+        unsigned int width, height;
+        XID mode;
+        unsigned short rotation;
+        int noutput;
+        XID* outputs;
+        unsigned short rotations;
+        int npossible;
+        XID* possible;
+    };
+    struct Api {
+        void* lib = dlopen("libXrandr.so.2", RTLD_LAZY | RTLD_LOCAL);
+        Resources* (*resources)(Display*, ::Window) =
+            lib ? reinterpret_cast<decltype(resources)>(dlsym(lib, "XRRGetScreenResourcesCurrent")) : nullptr;
+        void (*free_resources)(Resources*) =
+            lib ? reinterpret_cast<decltype(free_resources)>(dlsym(lib, "XRRFreeScreenResources")) : nullptr;
+        Crtc* (*crtc)(Display*, Resources*,
+                      XID) = lib ? reinterpret_cast<decltype(crtc)>(dlsym(lib, "XRRGetCrtcInfo")) : nullptr;
+        void (*free_crtc)(Crtc*) = lib ? reinterpret_cast<decltype(free_crtc)>(dlsym(lib, "XRRFreeCrtcInfo"))
+                                       : nullptr;
+        ~Api() {
+            if (lib)
+                dlclose(lib);
+        }
+    };
+    static Api api;
+    if (!api.resources || !api.free_resources || !api.crtc || !api.free_crtc)
+        return 60;
+    const auto root = DefaultRootWindow(display);
+    Resources* resources = api.resources(display, root);
+    if (!resources)
+        return 60;
+    XWindowAttributes attributes{};
+    int x = 0, y = 0;
+    ::Window child = 0;
+    XGetWindowAttributes(display, window, &attributes);
+    XTranslateCoordinates(display, window, root, 0, 0, &x, &y, &child);
+    double hz = 60;
+    int64_t best = -1;
+    for (int i = 0; i < resources->ncrtc; ++i) {
+        Crtc* crtc = api.crtc(display, resources, resources->crtcs[i]);
+        if (!crtc)
+            continue;
+        const int64_t overlap =
+            int64_t(std::max(0, std::min(x + attributes.width, crtc->x + int(crtc->width)) -
+                                    std::max(x, crtc->x))) *
+            std::max(0, std::min(y + attributes.height, crtc->y + int(crtc->height)) - std::max(y, crtc->y));
+        if (crtc->mode && overlap > best) {
+            for (int j = 0; j < resources->nmode; ++j) {
+                const auto& mode = resources->modes[j];
+                if (mode.id != crtc->mode || !mode.h_total || !mode.v_total || !mode.dot_clock)
+                    continue;
+                hz = double(mode.dot_clock) / double(mode.h_total) / double(mode.v_total);
+                if (mode.flags & 16u)
+                    hz *= 2;
+                if (mode.flags & 32u)
+                    hz *= .5;
+                best = overlap;
+                break;
+            }
+        }
+        api.free_crtc(crtc);
+    }
+    api.free_resources(resources);
+    return hz;
+}
+
 inline bool x11_handle(X11State* s, XEvent& e) {
     if (x11_clipboard_event(s, e)) return true;
     Window::Impl* o = s->owner;
@@ -17783,6 +18218,8 @@ inline bool x11_handle(X11State* s, XEvent& e) {
     case ConfigureNotify:
         if (e.xconfigure.window != s->win) break;
         {
+            if (!o->anim_fps_explicit || !o->move_fps_explicit)
+                o->display_refresh(x11_display_refresh(s->dpy, s->win));
             // 尺寸真的变了就不等出帧预算：服务器已经用背景色重铺了整窗，这一帧
             // 每晚一毫秒就多露一毫秒底色。Windows 后端在 WM_SIZE 里同步出帧同理。
             const bool resized = s->pw != e.xconfigure.width || s->ph != e.xconfigure.height;
@@ -18095,6 +18532,7 @@ inline void x11_create(Window* self, const WindowConfig& cfg) {
     o->ui.impl->text = tr;
 
     x11_create_backbuffer(s, w, h);
+    o->display_refresh(x11_display_refresh(s->dpy, s->win));
     o->ui.impl->canvas = &o->canvas;
     o->need_frame = true;
     x11_clipboard_windows().push_back(s);
@@ -18144,12 +18582,8 @@ void Window::render() {
     if (!s || !s->img) return;
 
     if (o->ui.impl->frame_open) { o->need_frame = true; return; }
-    timespec ts{};
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    uint64_t now = uint64_t(ts.tv_sec) * 1000u + uint64_t(ts.tv_nsec / 1000000);
-    float dt = o->last_frame_ms ? float(now - o->last_frame_ms) / 1000.0f : (1.0f / 60.0f);
+    float dt = o->frame_delta();
     if (dt > 0.25f) { o->ui.impl->caret_blink += dt - 0.25f; dt = 0.25f; }
-    o->last_frame_ms = now;
 
     detail::x11_feed_input(s);
     o->need_frame = false;   // 同 Windows：帧前清，帧内 repaint() 可再次置位
@@ -19073,7 +19507,13 @@ struct WaylandState {
     wl::Proxy *viewporter = nullptr, *viewport = nullptr, *fractional_manager = nullptr, *fractional = nullptr;
     wl::Proxy *decoration_manager = nullptr, *decoration = nullptr, *cursor_surface = nullptr;
     uint32_t seat_name = 0, compositor_name = 0, shm_name = 0, shell_name = 0;
-    struct Output { wl::Proxy* proxy = nullptr; int scale = 1; uint32_t name = 0; bool entered = false; };
+    struct Output {
+        wl::Proxy* proxy = nullptr;
+        int scale = 1;
+        uint32_t name = 0;
+        bool entered = false;
+        int refresh_mhz = 60000;
+    };
     std::list<Output> outputs;
     struct Buffer {
         wl::Proxy* proxy = nullptr;
@@ -19992,7 +20432,13 @@ inline void wayland_attach_text(WaylandState* s) {
 
 inline void wayland_output_scale(WaylandState* s) {
     int scale = 1;
-    for (const auto& output : s->outputs) if (output.entered) scale = std::max(scale, output.scale);
+    int refresh = 0;
+    for (const auto& output : s->outputs)
+        if (output.entered) {
+            scale = std::max(scale, output.scale);
+            refresh = std::max(refresh, output.refresh_mhz);
+        }
+    s->owner->display_refresh(refresh > 0 ? refresh / 1000.0 : 60.0);
     if (s->output_scale != scale) { s->output_scale = scale; wayland_scale_changed(s); }
 }
 inline void wayland_registry(WaylandState* s) {
@@ -20052,15 +20498,26 @@ inline void wayland_registry(WaylandState* s) {
                     void (*mode)(void*, wl::Proxy*, uint32_t, int32_t, int32_t, int32_t);
                     void (*done)(void*, wl::Proxy*);
                     void (*scale)(void*, wl::Proxy*, int32_t);
-                } output{
-                    [](void*, wl::Proxy*, int32_t, int32_t, int32_t, int32_t, int32_t, const char*, const char*, int32_t) {},
-                    [](void*, wl::Proxy*, uint32_t, int32_t, int32_t, int32_t) {},
-                    [](void* data, wl::Proxy*) { wayland_output_scale(static_cast<WaylandState*>(data)); },
-                    [](void* data, wl::Proxy* proxy, int32_t factor) {
-                        auto* s = static_cast<WaylandState*>(data);
-                        for (auto& output : s->outputs) if (output.proxy == proxy) output.scale = std::max(1, std::min(8, factor));
-                    }
-                };
+                } output{[](void*, wl::Proxy*, int32_t, int32_t, int32_t, int32_t, int32_t, const char*,
+                            const char*, int32_t) {},
+                         [](void* data, wl::Proxy* proxy, uint32_t flags, int32_t, int32_t, int32_t refresh) {
+                             if (!(flags & 1u) || refresh <= 0)
+                                 return;
+                             auto* state = static_cast<WaylandState*>(data);
+                             for (auto& output : state->outputs)
+                                 if (output.proxy == proxy)
+                                     output.refresh_mhz = refresh;
+                             wayland_output_scale(state);
+                         },
+                         [](void* data, wl::Proxy*) {
+                             wayland_output_scale(static_cast<WaylandState*>(data));
+                         },
+                         [](void* data, wl::Proxy* proxy, int32_t factor) {
+                             auto* s = static_cast<WaylandState*>(data);
+                             for (auto& output : s->outputs)
+                                 if (output.proxy == proxy)
+                                     output.scale = std::max(1, std::min(8, factor));
+                         }};
                 wl::listen(proxy, output, s);
             }
         },
@@ -20356,10 +20813,8 @@ void Window::render() {
     if (!s || o->ui.impl->frame_open) return;
     if (s->failed) return;
     if (!detail::wayland_resize(s)) return;
-    const auto now = detail::prof_now() / 1000;
-    float dt = o->last_frame_ms ? (now - o->last_frame_ms) / 1000.f : 1.f / 60;
+    float dt = o->frame_delta();
     if (dt > .25f) { o->ui.impl->caret_blink += dt - .25f; dt = .25f; }
-    o->last_frame_ms = now;
     detail::wayland_feed_input(s);
     o->need_frame = false;
     detail::ScopeExit cleanup([o] {
@@ -20919,6 +21374,12 @@ inline void cocoa_window_blur(id self, SEL, id) {
 inline void cocoa_sync_geometry(CocoaState* s) {
     if (!s->geometry_dirty || s->closed || s->owner->ui.impl->frame_open) return;
     const CGRect bounds = oc_send<CGRect>(s->view, sel_registerName("bounds"));
+    id screen = oc_send<id>(s->window, sel_registerName("screen"));
+    double refresh = 60;
+    if (screen && oc_send<bool>(screen, sel_registerName("respondsToSelector:"),
+                                sel_registerName("maximumFramesPerSecond")))
+        refresh = double(oc_send<long>(screen, sel_registerName("maximumFramesPerSecond")));
+    s->owner->display_refresh(refresh);
     const float scale = s->owner->cfg.high_dpi
         ? std::max(1.0f, float(oc_send<CGFloat>(s->window, sel_registerName("backingScaleFactor")))) : 1.0f;
     if (s->owner->scale != scale && s->owner->text)
@@ -20995,6 +21456,8 @@ inline void cocoa_create(Window* self, const WindowConfig& cfg) {
         class_addMethod(view_cls, sel_registerName("windowWillClose:"), reinterpret_cast<IMP>(cocoa_window_closed), "v@:@");
         class_addMethod(view_cls, sel_registerName("windowDidResize:"), reinterpret_cast<IMP>(cocoa_window_changed), "v@:@");
         class_addMethod(view_cls, sel_registerName("windowDidChangeBackingProperties:"), reinterpret_cast<IMP>(cocoa_window_changed), "v@:@");
+        class_addMethod(view_cls, sel_registerName("windowDidChangeScreen:"),
+                        reinterpret_cast<IMP>(cocoa_window_changed), "v@:@");
         class_addMethod(view_cls, sel_registerName("windowDidResignKey:"), reinterpret_cast<IMP>(cocoa_window_blur), "v@:@");
         objc_registerClassPair(view_cls);
     }
@@ -21138,12 +21601,8 @@ void Window::render() {
     detail::CocoaState* s = reinterpret_cast<detail::CocoaState*>(o->native);
     if (!s || !s->ctx) return;
     if (o->ui.impl->frame_open) { o->need_frame = true; return; }
-    timespec ts{};
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    uint64_t now = uint64_t(ts.tv_sec) * 1000u + uint64_t(ts.tv_nsec / 1000000);
-    float dt = o->last_frame_ms ? float(now - o->last_frame_ms) / 1000.0f : (1.0f / 60.0f);
+    float dt = o->frame_delta();
     if (dt > 0.25f) { o->ui.impl->caret_blink += dt - 0.25f; dt = 0.25f; }
-    o->last_frame_ms = now;
 
     detail::cocoa_feed_input(s);
     o->need_frame = false;   // 同 Windows：帧前清
@@ -21335,8 +21794,9 @@ void Window::run(const std::function<void(Ui&)>& frame) {
             const auto now = Clock::now();
             if ((o->need_frame || o->ui.animating() || o->ui.impl->repaint_timeout_ms() == 0)
                 && now >= o->next_frame_at) {
-                const auto budget = (o->move_only && !o->ui.impl->active)
-                    ? std::max(o->anim_budget_ms, o->move_budget_ms) : o->anim_budget_ms;
+                const auto budget_us = (o->move_only && !o->ui.impl->active)
+                                           ? std::max(o->anim_budget_us, o->move_budget_us)
+                                           : o->anim_budget_us;
                 o->self_repaint = false;
                 window->render();
 #ifdef AINO_PLATFORM_WINDOWS
@@ -21344,13 +21804,22 @@ void Window::run(const std::function<void(Ui&)>& frame) {
                     std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - now).count()));
 #endif
                 o->move_only = false;
-                o->next_frame_at = now + std::chrono::milliseconds(budget);
+                const auto period = std::chrono::microseconds(budget_us);
+                // Keep the phase across small wakeup delays rather than adding the
+                // delay to every frame. After idle/overrun start a fresh deadline.
+                const auto next = o->next_frame_at + period;
+                const auto finished = Clock::now();
+                o->next_frame_at =
+                    next > finished && next <= now + period ? next : std::max(now + period, finished);
             }
         }
         if (!impl->running) break;
         notify_closed();
         if (snapshot != windows) continue;
         int timeout = -1;
+#ifdef AINO_PLATFORM_WINDOWS
+        int64_t precise_timeout_us = -1;
+#endif
         auto limit = [&](int delay) { if (delay >= 0 && (timeout < 0 || delay < timeout)) timeout = delay; };
         for (Window* window : windows) {
             auto* o = window->impl;
@@ -21372,6 +21841,16 @@ void Window::run(const std::function<void(Ui&)>& frame) {
             const int timer = o->ui.impl->repaint_timeout_ms();
             if (o->need_frame || o->ui.animating()) limit(until_frame);
             else if (timer >= 0) limit(std::max(timer, until_frame));
+#ifdef AINO_PLATFORM_WINDOWS
+            if (o->need_frame || o->ui.animating() || timer >= 0) {
+                int64_t remaining = std::max<int64_t>(
+                    0, std::chrono::ceil<std::chrono::microseconds>(o->next_frame_at - Clock::now()).count());
+                if (!o->need_frame && !o->ui.animating())
+                    remaining = std::max(remaining, int64_t(timer) * 1000);
+                if (precise_timeout_us < 0 || remaining < precise_timeout_us)
+                    precise_timeout_us = remaining;
+            }
+#endif
         }
 #ifdef AINO_PLATFORM_WINDOWS
         // MsgWait 的句柄上限为 MAXIMUM_WAIT_OBJECTS - 1；每组之外的窗口用一个有界等待兜底。
@@ -21381,7 +21860,9 @@ void Window::run(const std::function<void(Ui&)>& frame) {
             if (event && handles.size() < MAXIMUM_WAIT_OBJECTS - 2) handles.push_back(event);
             else limit(16);
         }
-        HANDLE timer = detail::win_timer().arm_ms(timeout);
+        if (timeout >= 0 && (precise_timeout_us < 0 || int64_t(timeout) * 1000 < precise_timeout_us))
+            precise_timeout_us = int64_t(timeout) * 1000;
+        HANDLE timer = detail::win_timer().arm_us(precise_timeout_us);
         if (timer) handles.push_back(timer);
         MsgWaitForMultipleObjectsEx(DWORD(handles.size()), handles.data(),
             timer || timeout < 0 ? INFINITE : DWORD(timeout), QS_ALLINPUT, MWMO_INPUTAVAILABLE);

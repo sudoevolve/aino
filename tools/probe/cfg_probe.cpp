@@ -149,12 +149,34 @@ static void test_dpi_constraints() {
     }
 }
 
+static void test_refresh_period() {
+    aino::Window window({400, 300, "refresh period"});
+    check(window.ok(), "refresh window created");
+    if (!window.ok())
+        return;
+    auto* state = static_cast<aino::detail::Win32State*>(window.impl->native);
+    check(window.impl->anim_budget_us == aino::detail::win_refresh_budget_us(state->hwnd),
+          "default frame period follows display");
+    window.impl->display_refresh(144);
+    check(window.impl->anim_budget_us == 6944 && window.impl->move_budget_us == 6944,
+          "144 Hz retains microsecond precision");
+    window.set_move_fps(30);
+    window.impl->display_refresh(120);
+    check(window.impl->anim_budget_us == 8333 && window.impl->move_budget_us == 33333,
+          "display change preserves explicit pointer frame rate");
+    window.set_anim_fps(60);
+    window.impl->display_refresh(240);
+    check(window.impl->anim_budget_us == 16667 && window.impl->move_budget_us == 16667,
+          "explicit animation frame rate stays independent of display changes");
+}
+
 int main() {
     test_font_name();
     test_min_max();
     test_center();
     test_not_resizable();
     test_dpi_constraints();
+    test_refresh_period();
     std::printf("=== 通过 %d 项，失败 %d 项 ===\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }

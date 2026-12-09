@@ -230,6 +230,24 @@ static void test_button() {
     auto ddraw = [&]() { if (ui.button("禁用", box, dis)) ++dh; };
     d.click(box.cx(), box.cy(), ddraw);
     check(dh == 0, "disabled 不响应点击", "hits=" + num(dh));
+
+    // Body is outside the clip, but its focused ring extends into it.
+    auto clipped_focus = [&] {
+        ui.clear(aino::Color::white());
+        ui.impl->focus = reinterpret_cast<void*>(uintptr_t(ui.impl->widget_id("button", box, 0, 907)));
+        ui.impl->focus_by_mouse = false;
+        ui.push_clip({141, 20, 8, 36});
+        ui.button("focus", box, aino::Style().id(907));
+        ui.pop_clip();
+    };
+    d.idle(clipped_focus);
+    int ring_pixels = 0;
+    for (int y = 20; y < 56; ++y)
+        for (int x = 141; x < 149; ++x) {
+            const auto pixel = sf.at(float(x), float(y));
+            ring_pixels += pixel.r != 255 || pixel.g != 255 || pixel.b != 255;
+        }
+    check(ring_pixels > 0, "clipped button keeps the visible outer focus ring");
 }
 
 // ---------------------------------------------------------------- 2. 图标按钮
@@ -1040,6 +1058,34 @@ static void test_disabled_capture_and_long_popups() {
     }
 }
 
+static void test_large_text_line_reuse() {
+    Surface sf(640, 480);
+    Harness h(&sf);
+    Driver d{h.ui, 640, 480};
+    auto& ui = h.ui;
+    std::string value;
+    for (int i = 0; i < 4000; ++i)
+        value += "cached line 中文 é 0123456789\n";
+    const auto initial = value;
+    const aino::Rect box(20, 20, 500, 240);
+    auto draw = [&] {
+        ui.textarea(&value, box, aino::Style().id(1901));
+    };
+    d.click(30, 35, draw);
+    ui.impl->caret = 0;
+    ui.impl->sel_anchor = -1;
+    d.type("x", draw);
+    check(value == "x" + initial && ui.impl->caret == 1, "large cached textarea inserts without stale count");
+    d.key(aino::KEY_BACKSPACE, draw);
+    check(value == initial && ui.impl->caret == 0, "large cached textarea deletes after index reuse");
+    value[0] = 'A';
+    d.idle(draw);
+    const auto id = ui.impl->widget_id("textarea", box, 0, 1901);
+    const auto* cache = ui.impl->text_lines.peek(id);
+    check(cache && cache->src == value && cache->lines.front()[0] == 'A',
+          "same-byte-length external mutation invalidates reused line cache");
+}
+
 int main() {
     std::printf("== 存量控件交互断言 ==\n");
     test_button();
@@ -1065,6 +1111,7 @@ int main() {
     test_caret_schedule();
     test_coalesced_edit_and_scroll();
     test_disabled_capture_and_long_popups();
+    test_large_text_line_reuse();
     std::printf("=== 通过 %d 项，失败 %d 项 ===\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

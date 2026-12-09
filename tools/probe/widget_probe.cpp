@@ -372,6 +372,19 @@ static void test_grapheme_boundaries() {
           "previous boundary skips the entire regional-indicator pair");
     check(aino::utf8_next_grapheme(text, 0) == 2,
           "next boundary skips base letter and combining mark");
+    for (const std::string& lines : {std::string(), std::string("a\r\nb\n\n") + text,
+                                     text + "\n\xcc\x81"
+                                            "x",
+                                     std::string("\n\r\n")}) {
+        const aino::detail::GraphemeMap reference(lines);
+        for (int cp = -2; cp <= aino::utf8_count(lines) + 2; ++cp) {
+            check(aino::utf8_snap_grapheme(lines, cp) == reference.snap_codepoint(cp) &&
+                      aino::utf8_snap_grapheme(lines, cp, true) == reference.snap_codepoint(cp, true) &&
+                      aino::utf8_previous_grapheme(lines, cp) == reference.previous_codepoint(cp) &&
+                      aino::utf8_next_grapheme(lines, cp) == reference.next_codepoint(cp),
+                  "line-local grapheme mapping preserves full-map boundaries including CRLF and clamping");
+        }
+    }
 }
 
 // ---------------------------------------------------------------- 1. Toggle
