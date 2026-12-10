@@ -5063,12 +5063,17 @@ inline void raster_rrect_paint(Canvas& cv, const Rect& r, const RowPaint& paint,
     int y0 = (int)std::floor(r.y), y1 = (int)std::ceil(r.bottom());
     if (y1 > cv.h) y1 = cv.h;
     if (y0 < 0) y0 = 0;
+    const int clip_x0 = cv.clipped ? std::max(0, cv.clip_x0) : 0;
+    const int clip_x1 = cv.clipped ? std::min(cv.w, cv.clip_x1) : cv.w;
+    if (cv.clipped) {
+        y0 = std::max(y0, cv.clip_y0);
+        y1 = std::min(y1, cv.clip_y1);
+    }
+    if (r.right() <= clip_x0 || r.x >= clip_x1 || clip_x1 <= clip_x0) return;
     if (y1 <= y0) return;
     // 半径按短边折半，和 rr_span 内部一致；先算好才能推出"必定被覆盖"的内区
     const RRectGeo geo = make_rrgeo(r, rad, smooth);
-
     for (int py = y0; py < y1; ++py) {
-        if (cv.clipped && (py < cv.clip_y0 || py >= cv.clip_y1)) continue;
         const Color c = paint.at(float(py));
         if (c.a == 0) continue;
         float xls[AINO_SS], xrs[AINO_SS];
@@ -5088,8 +5093,8 @@ inline void raster_rrect_paint(Canvas& cv, const Rect& r, const RowPaint& paint,
             if (sp.xr < inr) inr = sp.xr;
         }
         if (mx <= mn) continue;
-        int px0 = std::max(int(std::floor(mn)), 0);
-        int px1 = std::min(int(std::ceil(mx)), cv.w);
+        int px0 = std::max(int(std::floor(mn)), clip_x0);
+        int px1 = std::min(int(std::ceil(mx)), clip_x1);
         if (px1 <= px0) continue;
 
         // ---- 实心内区：整段覆盖率恒为 1，整行快填 ----
@@ -5137,10 +5142,13 @@ inline void raster_rrect_stroke(Canvas& cv, const Rect& r, const Color& c, float
     int y0 = (int)std::floor(r.y), y1 = (int)std::ceil(r.bottom());
     if (y1 > cv.h) y1 = cv.h;
     if (y0 < 0) y0 = 0;
+    if (cv.clipped) { y0 = std::max(y0, cv.clip_y0); y1 = std::min(y1, cv.clip_y1); }
+    const int clip_x0 = cv.clipped ? std::max(0, cv.clip_x0) : 0;
+    const int clip_x1 = cv.clipped ? std::min(cv.w, cv.clip_x1) : cv.w;
+    if (r.right() <= clip_x0 || r.x >= clip_x1 || clip_x1 <= clip_x0) return;
     if (y1 <= y0) return;
 
     for (int py = y0; py < y1; ++py) {
-        if (cv.clipped && (py < cv.clip_y0 || py >= cv.clip_y1)) continue;
         float ol[AINO_SS], orr[AINO_SS], il[AINO_SS], irr[AINO_SS];
         float mn = 1e9f, mx = -1e9f;
         bool outer_all = true;          // 4 条子采样线都落在外框内
@@ -5172,8 +5180,8 @@ inline void raster_rrect_stroke(Canvas& cv, const Rect& r, const Color& c, float
             }
         }
         if (mx <= mn) continue;
-        int px0 = std::max(int(std::floor(mn)), 0);
-        int px1 = std::min(int(std::ceil(mx)), cv.w);
+        int px0 = std::max(int(std::floor(mn)), clip_x0);
+        int px1 = std::min(int(std::ceil(mx)), clip_x1);
         if (px1 <= px0) continue;
 
         // 恒覆盖（cov==1）的整段：[s0a,s1a) 左竖边、[s0b,s1b) 右竖边。
@@ -6657,9 +6665,19 @@ class DirectWriteTextRenderer : public GdiTextRenderer {
     int target_w_ = 0, target_h_ = 0;
 
     static bool uniform_background(const Canvas& cv, int x, int y, int w, int h, uint32_t background) {
+#if defined(AINO_CPU_SSE2)
+        const __m128i expected = _mm_set1_epi32(int(background));
+#endif
         for (int j = 0; j < h; ++j) {
             const auto* row = cv.px + size_t(y + j) * cv.stride + size_t(x) * 4;
-            for (int i = 0; i < w; ++i) {
+            int i = 0;
+#if defined(AINO_CPU_SSE2)
+            for (; i + 4 <= w; i += 4) {
+                const __m128i pixels = _mm_loadu_si128(reinterpret_cast<const __m128i*>(row + size_t(i) * 4));
+                if (_mm_movemask_epi8(_mm_cmpeq_epi32(pixels, expected)) != 0xffff) return false;
+            }
+#endif
+            for (; i < w; ++i) {
                 uint32_t value;
                 std::memcpy(&value, row + size_t(i) * 4, 4);
                 if (value != background)
@@ -6718,10 +6736,8 @@ class DirectWriteTextRenderer : public GdiTextRenderer {
         for (uint8_t ch : text) { key ^= ch; key *= 1099511628211ull; }
         auto found = layouts_.find(key);
         if (found != layouts_.end() && found->second.format_key == fk && found->second.text == text) {
-            if (layouts_.size() < 512) {
-                found->second.used = stamp;
-                layout_lru_.splice(layout_lru_.end(), layout_lru_, found->second.recency);
-            }
+            found->second.used = stamp;
+            layout_lru_.splice(layout_lru_.end(), layout_lru_, found->second.recency);
             return found->second.value;
         }
         const Format fmt = format(size, weight, mono);
@@ -6739,10 +6755,8 @@ class DirectWriteTextRenderer : public GdiTextRenderer {
         raw->SetMaxWidth(std::max(1.f, metrics.widthIncludingTrailingWhitespace));
         raw->SetMaxHeight(std::max(1.f, metrics.height));
         if (text.size() <= 4096) {
-            if (layouts_.size() >= 512)
-                return value;
             // 限制缓存的条目数和 UTF-8 总量；编辑中的长文不会无限保留旧 layout。
-            while (!layouts_.empty() && layout_bytes_ + text.size() > 128 * 1024) {
+            while (!layouts_.empty() && (layouts_.size() >= 512 || layout_bytes_ + text.size() > 128 * 1024)) {
                 auto old = layouts_.find(layout_lru_.front());
                 layout_bytes_ -= old->second.text.size();
                 layouts_.erase(old);
@@ -6810,12 +6824,10 @@ class DirectWriteTextRenderer : public GdiTextRenderer {
         uint64_t paint_key = 1469598103934665603ull;
         const uint64_t fk = format_key(size, weight, mono);
         const float phase_x = x - x0, phase_y = y - y0;
-        // Once the bounded layout cache is saturated, the workload is likely
-        // high-cardinality text. Avoid scanning each glyph rectangle trying to
-        // build a much smaller bitmap cache for that larger working set.
+        // Both caches retain the current working set as a long list scrolls.
+        // Repeated-paint admission below avoids caching one-off text.
         const bool cacheable =
-            degrees == 0 && text.size() <= 4096 && pixel_bytes <= (64u << 10) && layouts_.size() < 512;
-        bool plain = false;
+            degrees == 0 && text.size() <= 4096 && pixel_bytes <= (64u << 10);
         bool retain_paint = false;
         auto hash = [](uint64_t seed, const void* data, size_t bytes) {
             const auto* p = static_cast<const uint8_t*>(data);
@@ -6837,9 +6849,6 @@ class DirectWriteTextRenderer : public GdiTextRenderer {
         const size_t paint_slot = (paint_identity ^ (paint_identity >> 32)) & 1023u;
         if (cacheable) {
             std::memcpy(&background, cv.px + size_t(y0) * cv.stride + size_t(x0) * 4, 4);
-            plain = uniform_background(cv, x0, y0, paint_w, paint_h, background);
-        }
-        if (plain) {
             paint_key = hash(paint_identity, &background, sizeof(background));
             auto hit = painted_.find(paint_key);
             if (hit != painted_.end()) {
@@ -6847,7 +6856,8 @@ class DirectWriteTextRenderer : public GdiTextRenderer {
                 if (entry.text == text && entry.format == fk && entry.phase_x == phase_x &&
                     entry.phase_y == phase_y && entry.w == paint_w && entry.h == paint_h &&
                     entry.background == background && entry.color.r == color.r && entry.color.g == color.g &&
-                    entry.color.b == color.b && entry.color.a == color.a) {
+                    entry.color.b == color.b && entry.color.a == color.a &&
+                    uniform_background(cv, x0, y0, paint_w, paint_h, background)) {
                     entry.used = ++painted_clock_;
                     for (int j = 0; j < paint_h; ++j)
                         std::memcpy(cv.px + size_t(y0 + j) * cv.stride + size_t(x0) * 4,
@@ -6858,7 +6868,10 @@ class DirectWriteTextRenderer : public GdiTextRenderer {
             // Admit only repeated paints. A stream of unique counters/log messages
             // should not allocate and evict megabytes of single-use bitmaps.
             auto& seen = painted_seen_[paint_slot];
-            retain_paint = seen == paint_key;
+            // A fresh subpixel position cannot hit a retained paint yet. Defer
+            // the full background scan until reuse, and always verify every
+            // destination pixel before copying a cached DirectWrite result.
+            retain_paint = seen == paint_key && uniform_background(cv, x0, y0, paint_w, paint_h, background);
             seen = paint_key;
         }
         DIBSECTION dib{};
