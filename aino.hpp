@@ -2229,6 +2229,13 @@ public:
      * @param c 填充色。
      */
     void fill_circle(float cx, float cy, float radius, const Color& c);
+    /**
+     * @brief 填充由顶点围成的简单多边形。
+     * @param pts 逻辑坐标顶点，按顺序连接并自动闭合；奇偶规则填充，支持凹多边形。
+     * @param c 填充颜色，包含 alpha。
+     * @note 少于三个顶点、坐标非有限或颜色全透明时不绘制；尊重当前裁剪与绘制变换。
+     */
+    void fill_polygon(const std::vector<Vec2>& pts, const Color& c);
     // 月牙（图标用）：圆 (cx,cy,r) 减去圆 (cut_cx,cut_cy,cut_r)。
     // **不是**用背景色挖洞 —— 减法是几何上的，底下是什么色都不会穿帮。
     /**
@@ -7334,7 +7341,8 @@ public:
 // 每帧仍照常运行用户回调、布局和命中测试。只记录可独立重放的绘制操作，
 // 比较最终可见内容后再光栅化；需读回像素的操作在原位置提交全部待绘制命令。
 struct PaintOp {
-    enum Kind { Fill, Rounded, Stroke, Inner, Text, Mono, Circle, Line, Gradient, Shadow, Icon, Arc, Tail } kind;
+    enum Kind { Fill, Rounded, Stroke, Inner, Text, Mono, Circle, Line, Gradient, Shadow, Icon, Arc, Tail,
+                Polygon } kind;
     Rect box, clip;
     Color color;
     float radius = 0, width = 0, smooth = 0;
@@ -7344,6 +7352,7 @@ struct PaintOp {
     Color bottom;
     std::shared_ptr<const SystemIconMask> icon;
     float sweep = 0;
+    std::shared_ptr<const std::vector<Vec2>> polygon;
 
     Rect bounds() const {
         if (kind == Text || kind == Mono) return clip;
@@ -7358,6 +7367,14 @@ struct PaintOp {
     static bool equal(Rect a, Rect b) {
         return a.x == b.x && a.y == b.y && a.w == b.w && a.h == b.h;
     }
+    static bool same_polygon(const std::shared_ptr<const std::vector<Vec2>>& a,
+                             const std::shared_ptr<const std::vector<Vec2>>& b) {
+        if (a == b) return true;
+        if (!a || !b || a->size() != b->size()) return false;
+        for (size_t i = 0; i < a->size(); ++i)
+            if ((*a)[i].x != (*b)[i].x || (*a)[i].y != (*b)[i].y) return false;
+        return true;
+    }
     // 小数 DPI 下 (n / scale) * scale 有浮点尾差。只在整数平移时容许千分之一
     // 像素以内的误差，且不得跨越字形基线的取整边界。原位绘制仍严格比较。
     bool matches(const PaintOp& other, float dy) const {
@@ -7367,7 +7384,8 @@ struct PaintOp {
                 && std::floor(box.y + dy + .5f) == std::floor(other.box.y + .5f)))
             && color == other.color && radius == other.radius && width == other.width
             && smooth == other.smooth && font_size == other.font_size && weight == other.weight
-            && bottom == other.bottom && icon == other.icon && sweep == other.sweep && text == other.text;
+            && bottom == other.bottom && icon == other.icon && sweep == other.sweep
+            && same_polygon(polygon, other.polygon) && text == other.text;
     }
     bool same(const PaintOp& other) const { return equal(clip, other.clip) && matches(other, 0); }
 
@@ -7388,6 +7406,14 @@ struct PaintOp {
         case Shadow: raster_shadow(cv, r, radius, width, color, smooth); break;
         case Arc:    raster_arc(cv, r.x, r.y, radius, width, color, smooth, sweep, 1); break;
         case Tail:   raster_ring_tail(cv, r.x, r.y, radius, width, color, smooth, .14f, top); break;
+        case Polygon:
+            if (polygon) {
+                std::vector<Vec2> pts;
+                pts.reserve(polygon->size());
+                for (const Vec2& p : *polygon) pts.push_back(Vec2(r.x + p.x, r.y + p.y));
+                raster_poly(cv, pts, color);
+            }
+            break;
         case Gradient: {
             RowPaint paint;
             paint.c0 = color; paint.c1 = bottom; paint.grad = true;
@@ -8007,7 +8033,7 @@ struct Ui::Impl {
                       std::shared_ptr<const detail::SystemIconMask> icon = {}, float sweep = 0) {
         if (!can_record()) return false;
         detail::PaintOp op{kind, r, paint_clip(), color, radius, width, smooth, {}, 0, 400,
-                              bottom, std::move(icon), sweep};
+                              bottom, std::move(icon), sweep, {}};
         if (!op.bounds().empty()) recording->ops.push_back(std::move(op));
         return true;
     }
@@ -8018,7 +8044,7 @@ struct Ui::Impl {
         if (!clip.empty())
             recording->ops.push_back({mono ? detail::PaintOp::Mono : detail::PaintOp::Text,
                                       {x, y, 0, 0}, clip, color, 0, 0, 0,
-                                      str, size, weight, {}, {}, 0});
+                                      str, size, weight, {}, {}, 0, {}});
         return true;
     }
     // 直接访问像素的操作需要全幅画布；先按原顺序提交所有已记录命令。
@@ -8637,7 +8663,8 @@ void Ui::begin_frame(float w, float h, float dt, float dpi) {
     impl->next_hot_rect = Rect{};
     impl->next_region_hit = false;
     impl->hit_rects_next.clear();
-    // 滚轮归属用的滚动区快照：上一帧收集完的搬到 scroll_memo，本帧重新收集。
+    // 滚轮归属用的滚动区快照：通用 scroll() 与可溢出的 textarea 都会登记；
+    // 上一帧收集完的搬到 scroll_memo，本帧重新收集。
     impl->scroll_memo.swap(impl->scroll_memo_next);
     impl->scroll_memo_next.clear();
     impl->clips.clear();
@@ -9625,6 +9652,48 @@ void Ui::fill_circle(float cx, float cy, float radius, const Color& c) {
     const Vec2 p = impl->xf_map(cx, cy);
     if (impl->record_shape(detail::PaintOp::Circle, {p.x, p.y, 0, 0}, c, impl->xf_len(radius), 0, 0)) return;
     detail::raster_circle(impl->raster(), p.x, p.y, impl->xf_len(radius), c);
+}
+
+void Ui::fill_polygon(const std::vector<Vec2>& pts, const Color& c) {
+    detail::ProfTick _pt(&impl->pf_fill_us, &impl->pf_fill_n, impl->prof_on);
+    if (pts.size() < 3 || c.a == 0) return;
+    float x0 = pts[0].x, y0 = pts[0].y, x1 = x0, y1 = y0;
+    for (const Vec2& p : pts) {
+        if (!std::isfinite(p.x) || !std::isfinite(p.y)) return;
+        x0 = std::min(x0, p.x); y0 = std::min(y0, p.y);
+        x1 = std::max(x1, p.x); y1 = std::max(y1, p.y);
+    }
+    if (impl->measure_on) {
+        if (x1 > x0 && y1 > y0) impl->measure_add(Rect(x0, y0, x1 - x0, y1 - y0));
+        return;
+    }
+    if (!impl->canvas) return;
+
+    // 变换后的顶点同时作为包围盒和增量绘制记录的相对坐标。
+    std::vector<Vec2> mapped;
+    mapped.reserve(pts.size());
+    float left = 0, top = 0, right = 0, bottom = 0;
+    for (size_t i = 0; i < pts.size(); ++i) {
+        const Vec2 q = impl->xf_map(pts[i].x, pts[i].y);
+        if (!std::isfinite(q.x) || !std::isfinite(q.y)) return;
+        mapped.push_back(q);
+        left = i ? std::min(left, q.x) : q.x;
+        top = i ? std::min(top, q.y) : q.y;
+        right = i ? std::max(right, q.x) : q.x;
+        bottom = i ? std::max(bottom, q.y) : q.y;
+    }
+    if (right <= left || bottom <= top) return;
+    const Rect box(left, top, right - left, bottom - top);
+
+    if (impl->recording && impl->can_record(mapped.size() * sizeof(Vec2))) {
+        for (Vec2& p : mapped) { p.x -= left; p.y -= top; }
+        auto polygon = std::make_shared<const std::vector<Vec2>>(std::move(mapped));
+        detail::PaintOp op{detail::PaintOp::Polygon, box, impl->paint_clip(), c, 0, 0, 0, {}, 0, 400,
+                           {}, {}, 0, std::move(polygon)};
+        if (!op.bounds().empty()) impl->recording->ops.push_back(std::move(op));
+        return;
+    }
+    detail::raster_poly(impl->raster(), mapped, c);
 }
 
 void Ui::fill_crescent(float cx, float cy, float radius,
@@ -12735,9 +12804,20 @@ void Ui::image_well(const Rect& box, const Style& st) {
 }
 
 // -----------------------------------------------------------------------------
+namespace detail {
+// 滚动条绘制助手定义在本文件的滚动区一节；textarea 比它们更早定义，先留接口。
+bool textarea_scroll_interact(Ui::Impl* ui, uint64_t id, const Rect& box, float max_offset, float& offset);
+bool textarea_scroll_draw(Ui& ui, uint64_t id, const Rect& box, float max_offset, float& offset);
+inline Rect textarea_scroll_track(const Rect& box) {
+    return Rect(box.right() - 15.0f, box.y, 15.0f, box.h);
+}
+} // namespace detail
+
+// -----------------------------------------------------------------------------
 //  textarea —— 多行文本框
 //  与 input 共享同一套编辑状态（impl->caret / sel_anchor），差别只在"坐标 <-> 码点"
-//  的换算要过一层行号。'\n' 硬换行，不做软换行；超出视口时内部纵向滚动。
+//  的换算要过一层行号。'\n' 硬换行，不做软换行；超出视口时内部纵向滚动，
+//  并复用通用滚动区的 overlay 滚动条（滚轮、拖动滑块、点轨道）。
 // -----------------------------------------------------------------------------
 bool Ui::textarea(std::string* value, const Rect& box, const Style& st) {
     if (!value) return false;
@@ -12752,18 +12832,6 @@ bool Ui::textarea(std::string* value, const Rect& box, const Style& st) {
     const float pady = st.pad_y >= 0.0f ? st.pad_y : 8.0f;
     const float fs   = st.font_size > 0.0f ? st.font_size : th.font_size;
     const float lh   = std::max(line_height(fs), fs * 1.15f);
-
-    detail::Interact in = detail::interact(impl, id, box, enabled);
-    bool focused = detail::editor_focused(impl, id, enabled);
-    if (focused && impl->gate_blocked_here(box)) {   // 同上：焦点也要被挡住
-        detail::drop_focus(impl);
-        focused = false;
-    }
-    if (in.hovered || focused) set_cursor(Cursor::IBeam);
-
-    bool changed = false;
-    if (focused && impl->input.pressed[0] && !in.hovered) { detail::drop_focus(impl); focused = false; }
-    if (in.pressed) { detail::grab_focus(impl, id); focused = true; }
 
     // ---- 切行 + 每行码点数 + 行首 caret 偏移 ----
     // 三者都只由全文决定，所以一起缓存：光标闪烁期间每帧都要重画，而大文档
@@ -12879,12 +12947,43 @@ bool Ui::textarea(std::string* value, const Rect& box, const Style& st) {
     float max_off  = std::max(0.0f, need_h - view_h);
     int   n_cp     = cp_base.back() + cps_n.back();
 
+    // textarea 也是滚动区，只是偏移不走通用 ScrollScope。把可滚动的矩形按
+    // 当前嵌套深度登记进滚轮归属快照，外层通用滚动区下一帧才会在指针落到
+    // 这里时让路；内容不再溢出时不登记，滚轮重新交给外层。
+    if (enabled && max_off > 0.0f && !impl->measure_on)
+        impl->scroll_memo_next.push_back(Impl::ScrollRectMemo{box, int(impl->scroll_stack.size())});
+
     // 触摸滑动时取消悬停，但仍按指针位置路由滚动；偏移在本帧绘制前生效。
     if (max_off > 0.0f && enabled && pointer_available()
         && box.contains(impl->input.mouse.x, impl->input.mouse.y)
         && std::fabs(impl->input.wheel) > 0.001f) {
         tscroll = impl->wheel_offset(id, tscroll, -impl->input.wheel * 40.0f, max_off);
     }
+    tscroll = detail::clampf(tscroll, 0.0f, max_off);
+
+    // textarea 的纵向滚动是内建的：偏移存在自己的 tscroll 里，不走通用 scroll()
+    // 的偏移槽。这里把手势先交给同一套 overlay 滚动条——命中轨道时由它占用本次
+    // 按下，后面的文本交互就不会再顺手挪光标或抢焦点。
+    // 顶底各让开圆角，避免滑块压到输入框的圆角描边。
+    const float scroll_inset = std::min(rad, box.h * 0.25f);
+    const Rect scroll_box(box.x, box.y + scroll_inset, box.w,
+                          std::max(1.0f, box.h - scroll_inset * 2.0f));
+    if (enabled && max_off > 0.0f)
+        detail::textarea_scroll_interact(impl, id, scroll_box, max_off, tscroll);
+
+    detail::Interact in = detail::interact(impl, id, box, enabled);
+    bool focused = detail::editor_focused(impl, id, enabled);
+    if (focused && impl->gate_blocked_here(box)) {   // 同上：焦点也要被挡住
+        detail::drop_focus(impl);
+        focused = false;
+    }
+    const bool over_scrollbar = enabled && max_off > 0.0f
+        && detail::textarea_scroll_track(scroll_box).contains(impl->input.mouse.x, impl->input.mouse.y);
+    if ((in.hovered || focused) && !over_scrollbar) set_cursor(Cursor::IBeam);
+
+    bool changed = false;
+    if (focused && impl->input.pressed[0] && !in.hovered) { detail::drop_focus(impl); focused = false; }
+    if (in.pressed) { detail::grab_focus(impl, id); focused = true; }
 
     if (focused) {
         if (impl->caret > n_cp) impl->caret = n_cp;
@@ -12900,7 +12999,7 @@ bool Ui::textarea(std::string* value, const Rect& box, const Style& st) {
                                                  impl->input.mouse.x - (box.x + padx), fs, 400);
             return utf8_snap_grapheme(*value, to_caret(ln, col));
         };
-        if (impl->input.pressed[0] && in.hovered) {
+        if (in.pressed) {
             impl->caret = caret_at_mouse();
             if (impl->input.click_count >= 3) {
                 impl->sel_anchor = 0;
@@ -13222,6 +13321,9 @@ bool Ui::textarea(std::string* value, const Rect& box, const Style& st) {
         }
     }
 
+    // 滚动条是 overlay：出现时给文字让出右侧槽位，长行不会画到滑块下面。
+    const float text_right_pad = enabled && max_off > 0.0f ? std::max(padx, 9.5f) : padx;
+
     // 占位符 25%（同 Text Field）
     const Color fg = show_ph ? th.label3 : (!st.fg.is_none() ? st.fg : th.label);
 
@@ -13252,7 +13354,8 @@ bool Ui::textarea(std::string* value, const Rect& box, const Style& st) {
                       th.tint.with_alpha(170), 0.0f);
             draw_text(after, Rect(bx + bw + comp_w, y, std::max(box.w, 1.0f), lh), fg, ts);
         } else if (text_line != "\r") {
-            draw_text(text_line, Rect(box.x + padx, y, std::max(box.w - padx * 2.0f, 1.0f), lh), fg, ts);
+            draw_text(text_line, Rect(box.x + padx, y,
+                                     std::max(box.w - padx - text_right_pad, 1.0f), lh), fg, ts);
         }
     }
 
@@ -13279,6 +13382,10 @@ bool Ui::textarea(std::string* value, const Rect& box, const Style& st) {
     pop_clip();
 
     if (record) record->last = record->ops.size();
+    if (enabled && max_off > 0.0f) {
+        if (detail::textarea_scroll_draw(*this, id, scroll_box, max_off, tscroll))
+            request_frame_in(1.0f / 60.0f);
+    }
     if (focused) detail::paint_focus_ring(*this, box, rad, th.focus_ring, true);
     if (record) record->after_ring = record->ops.size();
     return changed;
@@ -15822,10 +15929,11 @@ struct ScrollbarDraw {
     bool  need_frame = false;   // 淡出中途，需要下一帧继续推进
 };
 
-inline ScrollbarDraw scrollbar_draw(Ui& ui, uint64_t id, const Rect& box, float max_offset) {
+inline ScrollbarDraw scrollbar_draw(Ui& ui, uint64_t id, const Rect& box, float max_offset,
+                                    float* external_offset = nullptr) {
     Ui::Impl* im = ui.impl;
     ScrollbarDraw out;
-    float& off = im->flags[id];
+    float& off = external_offset ? *external_offset : im->flags[id];
     off = clampf(off, 0.0f, max_offset);
     const uint64_t focus_id = scrollbar_slot(id, "scrollfocus");
     const Rect track = scrollbar_geom(box, off, max_offset).track;
@@ -15863,6 +15971,14 @@ inline ScrollbarDraw scrollbar_draw(Ui& ui, uint64_t id, const Rect& box, float 
     if (focused) paint_focus_ring(ui, g.thumb, 3.5f, ui.theme().focus_ring);
     out.need_frame = (a < 0.79f);
     return out;
+}
+
+bool textarea_scroll_interact(Ui::Impl* ui, uint64_t id, const Rect& box, float max_offset, float& offset) {
+    return scrollbar_interact(ui, id, box, max_offset, offset);
+}
+
+bool textarea_scroll_draw(Ui& ui, uint64_t id, const Rect& box, float max_offset, float& offset) {
+    return scrollbar_draw(ui, id, box, max_offset, &offset).need_frame;
 }
 } // namespace detail
 
