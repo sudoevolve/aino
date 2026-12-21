@@ -7441,6 +7441,10 @@ struct PaintList {
     size_t text_bytes = 0;
     float scroll = 0;
     size_t first = 0, last = 0, after_ring = 0;
+    // 编辑器的滚动条等浮层可随偏移独立移动，不要求逐帧相同：
+    // [overlay_first, overlay_end) 是位于 last..after_ring 之间的浮层命令，
+    // 滚动复用时会单独补画它们的旧位置、被搬移后的旧位置和新位置。
+    size_t overlay_first = 0, overlay_end = 0;
     uint64_t fonts = 0;
 
     void reset(Color color, uint64_t revision) {
@@ -7450,7 +7454,7 @@ struct PaintList {
         viewport = interior = {};
         editor = large_editor = false;
         text_bytes = 0;
-        first = last = after_ring = 0;
+        first = last = after_ring = overlay_first = overlay_end = 0;
         scroll = 0;
     }
     void add_scroll(Rect view, float offset, float gutter) {
@@ -7547,13 +7551,47 @@ inline bool scroll_damage(PaintDamage& damage, const PaintList& old, const Paint
         int(std::ceil(inner.x)), int(std::ceil(inner.y)),
         int(std::floor(inner.right())), int(std::floor(inner.bottom()))};
     if (area.left >= area.right || area.bottom - area.top <= std::abs(dy)) return false;
+    size_t overlay_old_begin = 0, overlay_old_end = 0;
+    size_t overlay_now_begin = 0, overlay_now_end = 0;
     if (now.editor) {
         // 编辑器内的背景、边框和焦点环固定，正文和光标随视口移动。
-        if (old.first != now.first || old.ops.size() - old.last != now.ops.size() - now.last) return false;
+        // 滚动条等浮层可随偏移变化或显隐，不要求逐帧相同；记录范围单独排除，
+        // 并在后面补画旧位置、被搬移后的旧位置和新位置。
+        auto overlay_range = [](const PaintList& list) {
+            if (list.overlay_first >= list.last && list.overlay_first <= list.overlay_end
+                && list.overlay_end <= list.after_ring)
+                return std::pair<size_t, size_t>{list.overlay_first, list.overlay_end};
+            return std::pair<size_t, size_t>{list.last, list.last};
+        };
+        const auto old_overlay = overlay_range(old);
+        const auto now_overlay = overlay_range(now);
+        overlay_old_begin = old_overlay.first; overlay_old_end = old_overlay.second;
+        overlay_now_begin = now_overlay.first; overlay_now_end = now_overlay.second;
+        if (old.first != now.first || old.first > old.last || now.first > now.last
+            || old.last > old_overlay.first || now.last > now_overlay.first
+            || old_overlay.second > old.after_ring || now_overlay.second > now.after_ring
+            || old.after_ring > old.ops.size() || now.after_ring > now.ops.size()) return false;
         for (size_t i = 0; i < now.first; ++i) if (!now.ops[i].same(old.ops[i])) return false;
-        for (size_t i = now.last; i < now.ops.size(); ++i) {
-            if (!now.ops[i].same(old.ops[old.last + i - now.last])) return false;
-            if (i >= now.after_ring && !now.ops[i].bounds().intersect(inner).empty()) return false;
+        // 正文之后、浮层之前的固定命令（通常为空）。
+        const size_t old_pre = old_overlay.first - old.last;
+        const size_t now_pre = now_overlay.first - now.last;
+        if (old_pre != now_pre) return false;
+        for (size_t i = 0; i < now_pre; ++i)
+            if (!now.ops[now.last + i].same(old.ops[old.last + i])) return false;
+        // 浮层之后、焦点环结束之前的固定命令（焦点环等）。
+        const size_t old_post = old.after_ring - old_overlay.second;
+        const size_t now_post = now.after_ring - now_overlay.second;
+        if (old_post != now_post) return false;
+        for (size_t i = 0; i < now_post; ++i)
+            if (!now.ops[now_overlay.second + i].same(old.ops[old_overlay.second + i])) return false;
+        // 编辑器之后的其他控件必须保持不变，且不能落在正文平移区域内。
+        const size_t old_tail = old.ops.size() - old.after_ring;
+        const size_t now_tail = now.ops.size() - now.after_ring;
+        if (old_tail != now_tail) return false;
+        for (size_t i = 0; i < now_tail; ++i) {
+            const PaintOp& op = now.ops[now.after_ring + i];
+            if (!op.same(old.ops[old.after_ring + i])) return false;
+            if (!op.bounds().intersect(inner).empty()) return false;
         }
         for (auto list : {&old, &now}) for (size_t i = list->first; i < list->last; ++i) {
             const Rect r = list->ops[i].bounds();
@@ -7573,6 +7611,22 @@ inline bool scroll_damage(PaintDamage& damage, const PaintList& old, const Paint
     if (now.editor) {
         damage.add(Rect::from_ltrb(float(area.left), now.viewport.y, float(area.right), float(top)));
         damage.add(Rect::from_ltrb(float(area.left), float(bottom), float(area.right), now.viewport.bottom()));
+        // 浮层不随正文平移：旧位置、被 damage.move 搬移后的旧位置和新位置都要补画。
+        Rect overlay_dirty;
+        auto include_overlay = [&](const PaintList& list, size_t begin, size_t end, float shift_y) {
+            for (size_t i = begin; i < end; ++i) {
+                const Rect r = list.ops[i].bounds().offset(0, shift_y);
+                if (r.empty()) continue;
+                if (overlay_dirty.empty()) overlay_dirty = r;
+                else overlay_dirty = Rect::from_ltrb(std::min(overlay_dirty.x, r.x),
+                    std::min(overlay_dirty.y, r.y), std::max(overlay_dirty.right(), r.right()),
+                    std::max(overlay_dirty.bottom(), r.bottom()));
+            }
+        };
+        include_overlay(old, overlay_old_begin, overlay_old_end, 0.0f);
+        include_overlay(old, overlay_old_begin, overlay_old_end, float(dy));
+        include_overlay(now, overlay_now_begin, overlay_now_end, 0.0f);
+        damage.add(overlay_dirty);
     } else {
         // 视口之外的固定工具栏、导航和滚动条可以独立更新。
         update(Rect::from_ltrb(0, 0, float(area.left), damage.bounds.h));
@@ -13382,10 +13436,14 @@ bool Ui::textarea(std::string* value, const Rect& box, const Style& st) {
     pop_clip();
 
     if (record) record->last = record->ops.size();
+    // 滚动条是覆盖在编辑器上的浮层，会随偏移移动或淡入淡出。
+    // 单独记录它的命令范围，避免滑块位置变化导致编辑器增量滚动整块失效。
+    if (record) record->overlay_first = record->ops.size();
     if (enabled && max_off > 0.0f) {
         if (detail::textarea_scroll_draw(*this, id, scroll_box, max_off, tscroll))
             request_frame_in(1.0f / 60.0f);
     }
+    if (record) record->overlay_end = record->ops.size();
     if (focused) detail::paint_focus_ring(*this, box, rad, th.focus_ring, true);
     if (record) record->after_ring = record->ops.size();
     return changed;

@@ -254,6 +254,82 @@ static void test_incremental_paint() {
     }
 }
 
+// 多行编辑器带覆盖式滚动条时，整数平移滚动仍须走复用路径；
+// 新旧滑块位置及被搬移的旧像素都要补画，逐帧与直接重绘比对。
+static void test_editor_overlay_scroll_reuse() {
+    struct Ink : TextRenderer {
+        void init(float, const std::string&, const std::string&) override {}
+        void release() override {}
+        float measure(const std::string& s, float, int) override { return float(s.size()) * 6; }
+        float ascent(float, int) override { return 10; }
+        float line_height(float, int) override { return 14; }
+        void draw(Canvas& cv, const std::string& s, float x, float y, float, int,
+                  const Color& c, const Rect& clip) override {
+            for (char ch : s) {
+                const Rect ink = Rect(x, y, 4, float(7 + ch % 6)).intersect(clip);
+                for (int row = int(ink.y); row < int(ink.bottom()); ++row)
+                    cv.blend_row(row, int(ink.x), int(ink.right()), c);
+                x += 6;
+            }
+        }
+    } ink;
+    constexpr int w = 300, h = 240;
+    const Rect box(20, 20, 250, 150);
+    std::string text;
+    for (int i = 0; i < 36; ++i) {
+        if (i) text += '\n';
+        text += "line " + std::to_string(i);
+    }
+    Buf reference(w, h), actual(w, h);
+    Ui ui_ref, ui_act;
+    const uint64_t id = ui_act.impl->widget_id("textarea", box, 0, 901);
+    float& offset = ui_act.impl->flags[id * 89u + 1u];
+    auto render = [&](Ui& ui, Canvas& cv, PaintList* list, float wheel) {
+        ui.impl->canvas = &cv;
+        ui.impl->text = &ink;
+        ui.impl->paint_list = list;
+        ui.begin_frame(float(w), float(h), 1.0f / 60.0f, 1.0f);
+        auto& in = ui.impl->input;
+        in = aino::Input{};
+        in.mouse = {box.x + 30.0f, box.y + 30.0f};
+        in.wheel = wheel;
+        // 按触摸滑动场景取消悬停，避免首帧悬停淡入改变边框颜色而干扰滚动复用判定。
+        in.pointer_hover = false;
+        in.touch_scrolling = true;
+        ui.clear(Color::hex(0xf5f5f7));
+        ui.textarea(&text, box, aino::Style().id(901).font(13.0f));
+        ui.end_frame();
+        ui.impl->paint_list = nullptr;
+    };
+    PaintList previous;
+    float previous_offset = 0.0f;
+    int frame = 0;
+    for (float wheel : {0.0f, -1.0f, -1.0f, -1.0f, 1.0f, 1.0f, 0.0f, 0.0f, -1.0f, -1.0f}) {
+        PaintList now;
+        render(ui_ref, reference.cv, nullptr, wheel);
+        render(ui_act, actual.cv, &now, wheel);
+        const float current_offset = offset;
+        const auto damage = paint_damage(frame ? &previous : nullptr, now, w, h);
+        if (frame && current_offset != previous_offset) {
+            const int want_dy = int(std::round(previous_offset - current_offset));
+            const bool overlay = now.overlay_end > now.overlay_first;
+            if (damage.dy != want_dy || !overlay) {
+                ++g_fail;
+                std::printf("  [FAIL] textarea overlay scroll reuse frame=%d dy=%d want=%d overlay=%d\n",
+                            frame, damage.dy, want_dy, int(overlay));
+            } else {
+                ++g_pass;
+            }
+        }
+        damage.move(actual.cv);
+        for (int i = 0; i < damage.count; ++i) now.paint(actual.cv, ink, 0, damage.regions[i]);
+        compare("textarea overlay scroll reuse", reference.cv, actual.cv, w, h);
+        previous = std::move(now);
+        previous_offset = current_offset;
+        ++frame;
+    }
+}
+
 // Independent inverse mapping, with no production copy/scanline shortcuts.
 static void test_image_transform() {
     Image image;
@@ -347,6 +423,7 @@ static void test_line_scan() {
 
 int main() {
     test_incremental_paint();
+    test_editor_overlay_scroll_reuse();
     test_line_scan();
     test_image_transform();
     const int W = 140, H = 90;
