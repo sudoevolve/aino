@@ -974,6 +974,33 @@ struct Theme {
 };
 
 // =============================================================================
+//  默认主题提供者 —— 可插拔的 *-theme.hpp 主题包入口
+//  主题头在包含时调用 set_default_theme_provider(&provider)，之后 Window 构造
+//  会以 provider(false) 作为初始主题，而不再写死 Theme::light()。未注册时行为
+//  与内置主题完全一致。约定的主题文件命名为 <name>-theme.hpp，与 aino.hpp 同目录，
+//  包含它即可替换默认主题。
+// =============================================================================
+/**
+ * @brief 默认主题提供者：dark=false 返回浅色主题，dark=true 返回深色主题。
+ */
+using DefaultThemeProvider = Theme (*)(bool dark);
+/**
+ * @brief 取得进程内唯一的默认主题提供者（未注册时为空指针）。
+ */
+inline DefaultThemeProvider& default_theme_provider() {
+    static DefaultThemeProvider provider = nullptr;   // inline 函数的静态局部变量全进程共享
+    return provider;
+}
+/**
+ * @brief 注册默认主题提供者；传 nullptr 恢复内置的 macOS 主题。
+ * @note 在创建 Window 之前调用。Window 构造时以 dark=false 调用一次提供者，
+ *       运行时明暗切换仍由 set_theme() 完成。
+ */
+inline void set_default_theme_provider(DefaultThemeProvider provider) {
+    default_theme_provider() = provider;
+}
+
+// =============================================================================
 //  三、Style —— 组件修饰器（可选参数），链式调用
 //    每种组件会读取它关心的字段；未被设置的字段（Color::none / 负数值）
 //    表示"沿用主题默认"。
@@ -16690,7 +16717,9 @@ Window::Window(const WindowConfig& cfg) : impl(new Impl()) {
     else if (cfg.anim_fps != 0.0f)
         set_anim_fps(cfg.anim_fps);
     impl->cfg.font_path = detail::resolve_font_path(cfg.font_path);
-    impl->theme = Theme::light();
+    // 初始主题：已注册默认主题提供者（*-theme.hpp 主题包）时用它的浅色主题，
+    // 否则沿用内置的 macOS 浅色主题。
+    impl->theme = default_theme_provider() ? default_theme_provider()(false) : Theme::light();
     // 字体家族名先进主题，再交给后端建文本渲染器 —— 渲染器和主题必须用同一个
     // 名字，否则"量出来的宽度"和"画出来的字形"会来自两套字体。
     if (!cfg.font_family.empty())      impl->theme.font_family = cfg.font_family;

@@ -19,6 +19,7 @@
 | [平台与功能边界](14-platform-status.md) | 原生后端支持范围及已知限制 |
 | [原生 Wayland](15-wayland.md) | 无 XWayland 构建、窗口、缩放、输入与剪贴板 |
 | [Android 接入](16-android.md) | NativeActivity 后端、接入要求、软键盘与触摸 |
+| [主题包](17-theme-packages.md) | `*-theme.hpp` 约定、最小示例与验证 |
 
 ## 开发约定
 
