@@ -206,6 +206,7 @@ CMakeLists.txt               示例构建配置
 - [14 平台与功能边界](docs/wiki/14-platform-status.md)
 - [15 原生 Wayland](docs/wiki/15-wayland.md)
 - [16 Android 接入](docs/wiki/16-android.md)
+- [17 主题包](docs/wiki/17-theme-packages.md)
 - [文档索引与发布说明](docs/README.md)
 
 ## License

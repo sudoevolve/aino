@@ -366,6 +366,8 @@ aino::Window window(cfg);                      // 初始主题来自 my_theme(fa
   自行调用 `set_default_theme_provider()` 注册，同时包含多个时后包含的生效。
 - 不注册提供者或传 `nullptr` 时，行为与没有该接口时完全一致。
 
+完整的主题包写法、字段清单与验证步骤见 [17 主题包](17-theme-packages.md)。
+
 ---
 
 ## 4. 属性生效规则
