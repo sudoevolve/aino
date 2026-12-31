@@ -1,15 +1,8 @@
 name: Website
 
 on:
-  push:
-    branches: [main]
-    paths:
-      - 'site/**'
-      - 'docs/wiki/**'
-      - 'screenshots/**'
-      - 'assets/aino_icon.png'
-      - 'tools/build_site.py'
-      - '.github/workflows/pages.yml'
+  release:
+    types: [published]
   workflow_dispatch:
 
 permissions:
