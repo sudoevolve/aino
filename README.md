@@ -4,7 +4,7 @@
 <h1 align="center">aino</h1>
 
 <p align="center">
-  <img src="assets/readme-banner.png" alt="aino — 纸白与夜色" width="100%">
+  <img src="assets/readme-banner.png" alt="aino" width="100%">
 </p>
 
 <p align="center">
@@ -13,35 +13,30 @@
   <sub><code>v0.5.8</code> &nbsp; <code>C++17</code> &nbsp; <code>Apache-2.0</code> &nbsp; Windows · macOS · Linux · Android</sub>
 </p>
 
-<p align="center">
-  纸白与夜色，同一套组件。<br>
-  有输入时才醒来，没有输入时保持安静。
-</p>
-
 aino 是一个单头文件的 C++17 界面库：立即模式的 API，CPU 光栅化，原生窗口、输入与系统字体。桌面端只需要 `aino.hpp`，不依赖第三方 UI 框架；视觉以 macOS 设置应用为参考，自带浅色与深色两套主题。
 
-## 日夜
+## 截图
 
 <p align="center">
   <a href="screenshots/gallery-overview.png"><img src="screenshots/gallery-overview.png" alt="组件画廊 · 亮色" width="49%"></a>
   <a href="screenshots/gallery-dark.png"><img src="screenshots/gallery-dark.png" alt="组件画廊 · 暗色" width="49%"></a>
 </p>
 
-<p align="center"><sub>01 &nbsp;—&nbsp; 组件画廊 &nbsp;·&nbsp; 左日 · 右夜</sub></p>
+<p align="center"><sub>01 &nbsp;—&nbsp; 组件画廊 · 亮色 / 暗色</sub></p>
 
 <p align="center">
   <a href="screenshots/cards-light.png"><img src="screenshots/cards-light.png" alt="卡片与列表 · 亮色" width="49%"></a>
   <a href="screenshots/cards-dark.png"><img src="screenshots/cards-dark.png" alt="卡片与列表 · 暗色" width="49%"></a>
 </p>
 
-<p align="center"><sub>02 &nbsp;—&nbsp; 卡片与列表 &nbsp;·&nbsp; 左日 · 右夜</sub></p>
+<p align="center"><sub>02 &nbsp;—&nbsp; 卡片与列表 · 亮色 / 暗色</sub></p>
 
 <p align="center">
   <a href="screenshots/settings-light.png"><img src="screenshots/settings-light.png" alt="设置页 · 亮色" width="49%"></a>
   <a href="screenshots/settings-dark.png"><img src="screenshots/settings-dark.png" alt="设置页 · 暗色" width="49%"></a>
 </p>
 
-<p align="center"><sub>03 &nbsp;—&nbsp; 设置页 &nbsp;·&nbsp; 左日 · 右夜</sub></p>
+<p align="center"><sub>03 &nbsp;—&nbsp; 设置页 · 亮色 / 暗色</sub></p>
 
 ## 基础
 
