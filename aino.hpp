@@ -11664,7 +11664,8 @@ void Ui::badge(const std::string& text, const Rect& box, const Style& st) {
     if (st.bg.is_none() && (bv == Style::Default || bv == Style::Destructive)) {
         const Color tone = (bv == Style::Destructive) ? th.red : th.tint;
         sk.base = tone; sk.base.a = 38;
-        sk.fg = tone;
+        // 浅色强调色（如黄色）直接当字会看不清：自动压深成同色系的深字
+        sk.fg = tone.luminance() > 0.5f ? tone.darken(0.58f) : tone;
     }
     if (sk.base.a > 0) fill_rect(box, sk.base, rad);
     if (sk.border_w > 0.0f && !sk.border.is_none())
