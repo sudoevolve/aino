@@ -347,6 +347,25 @@ win.set_theme(t);
 中性悬停填充使用 `fill3`。应用保存色板索引，切换浅深色后对新主题再次调用此方法。
 `same_as()` 比较全部颜色、尺寸表、度量与字体，`set_theme()` 不会对相同值重复排帧。
 
+### 3.6 默认主题提供者
+
+`Window` 构造时默认使用内置的 macOS 浅色主题。应用或第三方主题包可以在创建窗口前
+用 `set_default_theme_provider()` 替换这个初始主题：
+
+```cpp
+aino::Theme my_theme(bool dark) { return dark ? make_dark() : make_light(); }
+
+aino::set_default_theme_provider(&my_theme);   // 传 nullptr 恢复内置主题
+aino::Window window(cfg);                      // 初始主题来自 my_theme(false)
+```
+
+- 提供者签名为 `Theme (*)(bool dark)`；`Window` 构造时以 `dark=false` 调用一次。
+  运行时明暗切换仍由 `set_theme()` 完成，提供者不会在切换时再次调用。
+- 提供者返回的主题与 `Theme::light()` 走相同的字体、DPI 与配置覆盖流程。
+- 约定主题文件命名为 `<name>-theme.hpp` 并与 `aino.hpp` 同目录；主题头在包含时
+  自行调用 `set_default_theme_provider()` 注册，同时包含多个时后包含的生效。
+- 不注册提供者或传 `nullptr` 时，行为与没有该接口时完全一致。
+
 ---
 
 ## 4. 属性生效规则
