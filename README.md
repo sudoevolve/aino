@@ -1,4 +1,9 @@
 <p align="center">
+  <img src="assets/aino_icon.svg" alt="aino logo" width="112">
+</p>
+<h1 align="center">aino</h1>
+
+<p align="center">
   <img src="assets/readme-banner.png" alt="aino — 纸白与夜色" width="100%">
 </p>
 
@@ -13,7 +18,7 @@
   有输入时才醒来，没有输入时保持安静。
 </p>
 
-aino 是一个单头文件的 C++17 界面库：立即模式的 API，CPU 光栅化，原生窗口、输入与系统字体。桌面端只需要一个 `aino.hpp`，不依赖第三方 UI 框架；视觉以 macOS 设置应用为参考，自带浅色与深色两套主题。
+aino 是一个单头文件的 C++17 界面库：立即模式的 API，CPU 光栅化，原生窗口、输入与系统字体。桌面端只需要 `aino.hpp`，不依赖第三方 UI 框架；视觉以 macOS 设置应用为参考，自带浅色与深色两套主题。
 
 ## 日夜
 
